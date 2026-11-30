@@ -18,14 +18,15 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 
 /**
- * WO-181 Phase 2: Thor TV Modular Hub & Instant Screensaver Launcher.
- * - Launch with `--es mode mjolnir_storm` or `--es mode thor_dashboard` to go straight to full-screen stage.
- * - Launch normally from Google TV Apps row to pick modes or switch the active idle screensaver profile via D-pad.
+ * WO-181 + WO-274: Thor TV Modular Hub & Instant Screensaver Launcher.
+ * Modes: `mjolnir_1080p` (True 1920x1080 Hardware Video), `mjolnir_storm` (Live 3D WebGL), `thor_dashboard` (Norse Clock).
  */
 class ThorTvMainActivity : AppCompatActivity() {
 
     private var rootFrame: FrameLayout? = null
-    private var activeStage: ThorTvScreensaverView? = null
+    private var activeWebStage: ThorTvScreensaverView? = null
+    private var activeVideoStage: ThorTvVideoStageView? = null
+    private var isStageShowing = false
     private var statusTv: TextView? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,23 +49,44 @@ class ThorTvMainActivity : AppCompatActivity() {
     private fun handleIntentMode(src: Intent?) {
         val mode = src?.getStringExtra("mode")?.trim()?.lowercase() ?: ""
         when (mode) {
+            ThorTvScreensaverView.PROFILE_1080P -> showFullScreenStage(ThorTvScreensaverView.PROFILE_1080P)
             ThorTvScreensaverView.PROFILE_STORM -> showFullScreenStage(ThorTvScreensaverView.PROFILE_STORM)
             ThorTvScreensaverView.PROFILE_DASHBOARD -> showFullScreenStage(ThorTvScreensaverView.PROFILE_DASHBOARD)
             else -> showTvHub()
         }
     }
 
+    private fun releaseStages() {
+        activeVideoStage?.release()
+        activeVideoStage = null
+        activeWebStage?.release()
+        activeWebStage = null
+        isStageShowing = false
+    }
+
     @Suppress("DEPRECATION")
     private fun showFullScreenStage(profile: String) {
-        activeStage?.release()
-        activeStage = null
+        releaseStages()
         val rf = rootFrame ?: return
         rf.removeAllViews()
-        val stage = ThorTvScreensaverView(this, profile = profile)
-        activeStage = stage
-        rf.addView(stage, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-        ))
+        isStageShowing = true
+
+        if (profile == ThorTvScreensaverView.PROFILE_1080P) {
+            val vs = ThorTvVideoStageView(this) {
+                showFullScreenStage(ThorTvScreensaverView.PROFILE_STORM)
+            }
+            activeVideoStage = vs
+            rf.addView(vs, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            ))
+        } else {
+            val stage = ThorTvScreensaverView(this, profile = profile)
+            activeWebStage = stage
+            rf.addView(stage, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            ))
+        }
+
         window.decorView.systemUiVisibility = (
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
                 View.SYSTEM_UI_FLAG_FULLSCREEN or
@@ -76,31 +98,30 @@ class ThorTvMainActivity : AppCompatActivity() {
     }
 
     private fun showTvHub() {
-        activeStage?.release()
-        activeStage = null
+        releaseStages()
         val rf = rootFrame ?: return
         rf.removeAllViews()
 
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(48), dp(28), dp(48), dp(28))
+            setPadding(dp(48), dp(22), dp(48), dp(22))
         }
 
         col.addView(TextView(this).apply {
             text = "THOR TV  \u00B7  SOVEREIGN CAMPER DECK"
             typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 25f)
             setTextColor(Color.parseColor("#FDE68A"))
             letterSpacing = 0.12f
             gravity = Gravity.CENTER
         })
 
         val st = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTextColor(Color.parseColor("#94A3B8"))
             gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, dp(24))
+            setPadding(0, dp(6), 0, dp(18))
         }
         statusTv = st
         col.addView(st)
@@ -109,49 +130,43 @@ class ThorTvMainActivity : AppCompatActivity() {
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(dp(460), LinearLayout.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(dp(500), LinearLayout.LayoutParams.WRAP_CONTENT)
         }
 
-        val b1 = makeTvButton("Launch Living Mjolnir Storm (3D Raven)", "#EAB308") {
+        val b0 = makeTvButton("Launch Living Mjolnir Storm (True 1080p HD)", "#F59E0B") {
+            showFullScreenStage(ThorTvScreensaverView.PROFILE_1080P)
+        }
+        val b1 = makeTvButton("Launch Living Mjolnir Storm (Live 3D WebGL)", "#38BDF8") {
             showFullScreenStage(ThorTvScreensaverView.PROFILE_STORM)
         }
-        val b2 = makeTvButton("Launch Norse Command Clock", "#38BDF8") {
+        val b2 = makeTvButton("Launch Norse Command Clock", "#22C55E") {
             showFullScreenStage(ThorTvScreensaverView.PROFILE_DASHBOARD)
         }
-        val b3 = makeTvButton("Set Idle Screensaver: Living Mjolnir Storm", "#22C55E") {
-            ThorTvScreensaverView.saveProfile(this, ThorTvScreensaverView.PROFILE_STORM)
+        val b3 = makeTvButton("Set Idle Screensaver: True 1080p HD Storm", "#A855F7") {
+            ThorTvScreensaverView.saveProfile(this, ThorTvScreensaverView.PROFILE_1080P)
             refreshStatusLabel()
-            Toast.makeText(this, "Idle Screensaver Profile: Living Mjolnir Storm", Toast.LENGTH_SHORT).show()
-        }
-        val b4 = makeTvButton("Set Idle Screensaver: Norse Command Clock", "#A855F7") {
-            ThorTvScreensaverView.saveProfile(this, ThorTvScreensaverView.PROFILE_DASHBOARD)
-            refreshStatusLabel()
-            Toast.makeText(this, "Idle Screensaver Profile: Norse Command Clock", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Idle Screensaver: True 1080p HD Storm", Toast.LENGTH_SHORT).show()
         }
 
+        btnRow.addView(b0)
         btnRow.addView(b1)
         btnRow.addView(b2)
         btnRow.addView(b3)
-        btnRow.addView(b4)
         col.addView(btnRow)
-
-        col.addView(TextView(this).apply {
-            text = "Tip: Say 'Thor, switch TV screensaver to Google Ambient' anytime to return to stock Backdrop."
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(Color.parseColor("#64748B"))
-            gravity = Gravity.CENTER
-            setPadding(0, dp(20), 0, 0)
-        })
 
         rf.addView(col, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
-        b1.requestFocus()
+        b0.requestFocus()
     }
 
     private fun refreshStatusLabel() {
         val cur = ThorTvScreensaverView.getSavedProfile(this)
-        val pretty = if (cur == ThorTvScreensaverView.PROFILE_DASHBOARD) "Norse Command Clock" else "Living Mjolnir Storm (3D Raven)"
+        val pretty = when (cur) {
+            ThorTvScreensaverView.PROFILE_DASHBOARD -> "Norse Command Clock"
+            ThorTvScreensaverView.PROFILE_STORM -> "Living Mjolnir Storm (Live 3D WebGL)"
+            else -> "Living Mjolnir Storm (True 1080p60 HD)"
+        }
         statusTv?.text = "Active Thor Idle Profile: $pretty"
     }
 
@@ -169,15 +184,15 @@ class ThorTvMainActivity : AppCompatActivity() {
         return Button(this).apply {
             text = label
             isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setTextColor(Color.parseColor("#F8FAFC"))
             background = unfocusedBg
             isFocusable = true
             isFocusableInTouchMode = true
-            setPadding(dp(20), dp(14), dp(20), dp(14))
+            setPadding(dp(20), dp(12), dp(20), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
+            ).apply { bottomMargin = dp(10) }
             setOnFocusChangeListener { _, hasFocus ->
                 background = if (hasFocus) focusedBg else unfocusedBg
             }
@@ -186,7 +201,7 @@ class ThorTvMainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (activeStage != null && (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)) {
+        if (isStageShowing && (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)) {
             showTvHub()
             return true
         }
@@ -194,8 +209,7 @@ class ThorTvMainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        activeStage?.release()
-        activeStage = null
+        releaseStages()
         super.onDestroy()
     }
 

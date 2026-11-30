@@ -31,15 +31,20 @@ class ThorTvScreensaverView(
         private const val VIRTUAL_HOST = "thor-local.assets"
         const val PREFS_NAME = "thor_tv_prefs"
         const val KEY_PROFILE = "active_profile"
+        const val PROFILE_1080P = "mjolnir_1080p"
         const val PROFILE_STORM = "mjolnir_storm"
         const val PROFILE_DASHBOARD = "thor_dashboard"
 
         fun getSavedProfile(ctx: Context): String =
             ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_PROFILE, PROFILE_STORM) ?: PROFILE_STORM
+                .getString(KEY_PROFILE, PROFILE_1080P) ?: PROFILE_1080P
 
         fun saveProfile(ctx: Context, profile: String) {
-            val clean = if (profile == PROFILE_DASHBOARD) PROFILE_DASHBOARD else PROFILE_STORM
+            val clean = when (profile) {
+                PROFILE_DASHBOARD -> PROFILE_DASHBOARD
+                PROFILE_STORM -> PROFILE_STORM
+                else -> PROFILE_1080P
+            }
             ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit().putString(KEY_PROFILE, clean).apply()
         }
