@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <style name="Theme.ThorTv" parent="Theme.AppCompat.NoActionBar">
-        <item name="android:windowBackground">#020305</item>
-        <item name="android:colorBackground">#020305</item>
-    </style>
-</resources>

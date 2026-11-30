@@ -1,8 +1,0 @@
-com.example.thortv-pngs-0 C:\Users\craft\AndroidStudioProjects\ThorMobile\tv\build\generated\res\pngs\debug
-com.example.thortv-updated_navigation_xml-1 C:\Users\craft\AndroidStudioProjects\ThorMobile\tv\build\generated\updated_navigation_xml\debug
-com.example.thortv-packageDebugResources-2 C:\Users\craft\AndroidStudioProjects\ThorMobile\tv\build\intermediates\incremental\debug\packageDebugResources\merged.dir
-com.example.thortv-packageDebugResources-3 C:\Users\craft\AndroidStudioProjects\ThorMobile\tv\build\intermediates\incremental\debug\packageDebugResources\stripped.dir
-com.example.thortv-debug-4 C:\Users\craft\AndroidStudioProjects\ThorMobile\tv\build\intermediates\merged_res\debug\mergeDebugResources
-com.example.thortv-debug-5 C:\Users\craft\AndroidStudioProjects\ThorMobile\tv\src\debug\res
-com.example.thortv-main-6 C:\Users\craft\AndroidStudioProjects\ThorMobile\tv\src\main\res
-gradleHome-0 C:\Users\craft\.gradle

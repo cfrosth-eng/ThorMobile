@@ -1,5 +1,0 @@
-com.example.thortv
-drawable ic_thor_tv
-drawable tv_banner
-style Theme_ThorTv
-xml thor_tv_dream
