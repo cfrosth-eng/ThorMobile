@@ -23,4 +23,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "ThorMobile"
-include(":app")
+include(":app", ":tv")

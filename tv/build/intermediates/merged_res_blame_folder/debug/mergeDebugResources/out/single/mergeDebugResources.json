@@ -1,0 +1,14 @@
+[
+    {
+        "merged": "com.example.thortv-debug-19:/xml_thor_tv_dream.xml.flat",
+        "source": "com.example.thortv-main-21:/xml/thor_tv_dream.xml"
+    },
+    {
+        "merged": "com.example.thortv-debug-19:/drawable_tv_banner.png.flat",
+        "source": "com.example.thortv-main-21:/drawable/tv_banner.png"
+    },
+    {
+        "merged": "com.example.thortv-debug-19:/drawable_ic_thor_tv.png.flat",
+        "source": "com.example.thortv-main-21:/drawable/ic_thor_tv.png"
+    }
+]
