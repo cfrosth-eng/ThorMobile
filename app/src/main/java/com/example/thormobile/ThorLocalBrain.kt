@@ -45,10 +45,9 @@ class ThorLocalBrain(private val context: Context) {
         initLocalTts()
         val f = resolveModelFile()
         if (f != null) {
-            Log.i(TAG, "Gemma 4 E2B model verified on storage: ${f.absolutePath} (${f.length() / (1024 * 1024)} MB) -> Pre-warming in RAM...")
-            executor.execute {
-                try { ensureEngineLoaded() } catch (e: Throwable) { Log.w(TAG, "Prewarm note: ${e.message}") }
-            }
+            // WO-273 (ISS-0014): Keep Gemma 4 E2B lazy-loaded on disk while online so ThorMobile does not swell to 1.3GB PSS.
+            // Offline dead-zone turns automatically call ensureEngineLoaded() on demand.
+            Log.i(TAG, "Gemma 4 E2B model verified on storage: ${f.absolutePath} (${f.length() / (1024 * 1024)} MB) -> Ready for lazy dead-zone load.")
         } else {
             Log.w(TAG, "Gemma 4 E2B model NOT found on storage at boot.")
         }

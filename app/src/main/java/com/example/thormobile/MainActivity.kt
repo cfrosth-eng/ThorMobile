@@ -54,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private var rearCamOrbRefs: OrbTileRefs? = null
     private var ravenOrbRefs: OrbTileRefs? = null
     private var ravenCenterBadgeTv: TextView? = null
+    private var lastUiStateMask: Int = -1
 
     private val toggleUiHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val toggleUiTicker = object : Runnable {
@@ -82,7 +83,8 @@ class MainActivity : AppCompatActivity() {
         }
         try {
             assets.open("norse_art/hall_backdrop.png").use { inp ->
-                val bmp = BitmapFactory.decodeStream(inp)
+                val opts = BitmapFactory.Options().apply { inSampleSize = 2; inPreferredConfig = android.graphics.Bitmap.Config.RGB_565 }
+                val bmp = BitmapFactory.decodeStream(inp, null, opts)
                 if (bmp != null) {
                     outerFrame.addView(ImageView(this).apply {
                         setImageBitmap(bmp)
@@ -468,7 +470,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        updateVoiceToggleButtonAppearance()
+        updateVoiceToggleButtonAppearance(force = true)
         refreshRavenFolderCountsBadge()
         toggleUiHandler.removeCallbacks(toggleUiTicker)
         toggleUiHandler.post(toggleUiTicker)
@@ -477,6 +479,18 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         toggleUiHandler.removeCallbacks(toggleUiTicker)
+    }
+
+    override fun onDestroy() {
+        toggleUiHandler.removeCallbacksAndMessages(null)
+        try { uiIo.shutdownNow() } catch (_: Exception) {}
+        voiceOrbRefs = null
+        displayShareOrbRefs = null
+        torchOrbRefs = null
+        rearCamOrbRefs = null
+        ravenOrbRefs = null
+        ravenCenterBadgeTv = null
+        super.onDestroy()
     }
 
     private fun buildRunicDivider(runes: String): LinearLayout {
@@ -775,7 +789,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateVoiceToggleButtonAppearance() {
+    private fun updateVoiceToggleButtonAppearance(force: Boolean = false) {
+        val stateMask =
+            (if (FloatingThorService.isServiceRunning) 1 else 0) or
+            (if (ThorDisplayShareService.isDisplayShareActive) 2 else 0) or
+            (if (ThorFlashlightAndLensService.isTorchOn) 4 else 0) or
+            (if (ThorFlashlightAndLensService.isRearCameraActive) 8 else 0)
+        if (!force && stateMask == lastUiStateMask) return
+        lastUiStateMask = stateMask
         voiceOrbRefs?.let { refs ->
             val on = FloatingThorService.isServiceRunning
             refs.ringFrame.background = makeOrbRingDrawable(if (on) "#22C55E" else "#B45309", if (on) 3 else 2)
