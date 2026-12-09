@@ -180,7 +180,7 @@ class MainActivity : AppCompatActivity() {
         voiceOrbRefs = voiceRefs
 
         val (ravenCard, ravenRefs) = buildClassicOrbTile(
-            label = "Raven Mail",
+            label = "Raven Dispatch",
             iconRes = R.drawable.orb_classic_crimson,
             accentHex = "#EF4444",
             initialStatus = "INBOX",
@@ -414,21 +414,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun routeIncomingAndroidShareIntent(src: Intent?) {
-        if (src?.action != Intent.ACTION_SEND) return
+        val act = src?.action ?: return
+        if (act != Intent.ACTION_SEND && act != Intent.ACTION_SEND_MULTIPLE) return
         val mime = src.type ?: ""
         val sharedText = src.getStringExtra(Intent.EXTRA_TEXT) ?: ""
-        val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            src.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        val sharedUris = ArrayList<String>()
+        if (act == Intent.ACTION_SEND) {
+            val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                src.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                src.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (streamUri != null) sharedUris.add(streamUri.toString())
         } else {
-            @Suppress("DEPRECATION")
-            src.getParcelableExtra(Intent.EXTRA_STREAM)
+            val list: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                src.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                src.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            list?.take(6)?.forEach { sharedUris.add(it.toString()) }
         }
-        if (sharedText.isNotEmpty() || streamUri != null) {
+        if (sharedText.isNotEmpty() || sharedUris.isNotEmpty()) {
             val rcIntent = Intent(this, RavenCenterActivity::class.java).apply {
                 putExtra(RavenCenterActivity.EXTRA_OPEN_COMPOSE, true)
                 putExtra(RavenCenterActivity.EXTRA_SHARED_TEXT, sharedText)
-                putExtra(RavenCenterActivity.EXTRA_SHARED_URI, streamUri?.toString() ?: "")
+                putExtra(RavenCenterActivity.EXTRA_SHARED_URI, sharedUris.firstOrNull() ?: "")
+                putStringArrayListExtra(RavenCenterActivity.EXTRA_SHARED_URIS, sharedUris)
                 putExtra(RavenCenterActivity.EXTRA_SHARED_MIME, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             src.action = ""
             startActivity(rcIntent)
@@ -442,7 +457,7 @@ class MainActivity : AppCompatActivity() {
             val hasUnread = LivingPedestalDirector.hasUnreadRaven
             styleStatusPill(
                 refs.statusPill,
-                if (hasUnread) "NEW MAIL" else compact,
+                if (hasUnread) "NEW RAVEN" else compact,
                 if (hasUnread) "#3B0A16" else "#182235",
                 if (hasUnread) "#F43F5E" else "#64748B",
                 if (hasUnread) "#FDA4AF" else "#CBD5E1",

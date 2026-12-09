@@ -19,5 +19,7 @@ data class RavenMessageEntity(
     val timestampMs: Long = System.currentTimeMillis(),
     val timestampEt: String = "",
     val isRead: Boolean = false,
-    val syncStatus: String = "SYNCED" // "SYNCED" or "QUEUED_OFFLINE"
+    val syncStatus: String = "SYNCED", // "SYNCED" or "QUEUED_OFFLINE"
+    val attachmentsJson: String = "[]",
+    val isPinned: Boolean = false
 )

@@ -99,6 +99,7 @@ object VikingPopupOverlayManager {
     private var ravenThumbCard: FrameLayout? = null
     private var ravenThumbImage: ImageView? = null
     private var ravenLinksContainer: LinearLayout? = null
+    private var ravenQuickBar: LinearLayout? = null
 
     @Volatile private var dismissedStagedKey: String = ""
     @Volatile private var dismissedShieldPatchKey: String = ""
@@ -713,14 +714,14 @@ object VikingPopupOverlayManager {
         showOrUpdateVikingShield(
             cleanBase = cleanBase,
             eventKey = lastRavenKey.ifBlank { "RAVEN_${System.currentTimeMillis()}" },
-            headerText = "ᚦᚱ • RAVEN MESSAGE • HUGINN & MUNINN",
+            headerText = "\u16BA\u16B1 \u2022 RAVEN DISPATCH \u2022 HUGINN & MUNINN",
             mainTitle = safeTitle,
             subText = lastRavenMessage,
             progressPct = 100,
             mode = "RAVEN"
         )
         val tidyText = extractAndPopulateRavenLinks(lastRavenMessage, lastRavenLinks)
-        subtitleView?.text = tidyText
+        subtitleView?.text = RavenDispatchUiUtils.formatRavenMarkdown(tidyText)
         ravenBodyScroll?.post { ravenBodyScroll?.scrollTo(0, 0) }
     }
 
@@ -1489,7 +1490,7 @@ object VikingPopupOverlayManager {
 
         runeHeaderView?.text = headerText
         titleView?.text = mainTitle
-        subtitleView?.text = subText
+        subtitleView?.text = if (mode == "RAVEN") RavenDispatchUiUtils.formatRavenMarkdown(subText) else subText
         progressBar?.progress = progressPct.coerceIn(0, 100)
 
         val isRavenMode = (mode == "RAVEN")
@@ -1515,7 +1516,8 @@ object VikingPopupOverlayManager {
 
         when (mode) {
             "RAVEN" -> {
-                pctLabelView?.text = "HUGINN & MUNINN • SCROLL TO READ • REPLY BELOW"
+                pctLabelView?.text = "SWIPE TEXT TO SCROLL \u2022 DRAG TOP BAR TO MOVE"
+                ravenQuickBar?.visibility = View.VISIBLE
                 pctLabelView?.setTextColor(Color.parseColor("#F5B942"))
                 progressBar?.visibility = View.GONE
                 ravenReplyBar?.visibility = View.VISIBLE
@@ -1545,7 +1547,7 @@ object VikingPopupOverlayManager {
                     hideRecallBadge()
                     LivingPedestalDirector.dismissUnreadRavenWithTakeoff(ctx)
                 }
-                declineBtn?.text = "📬 INBOX"
+                declineBtn?.text = "\uD83D\uDCEC DISPATCH"
                 declineBtn?.setTextColor(Color.parseColor("#7DD3FC"))
                 declineBtn?.background = makePillDrawable("#0B2545", "#38BDF8", 1, 99, ctx)
                 declineBtn?.visibility = View.VISIBLE
@@ -1561,6 +1563,7 @@ object VikingPopupOverlayManager {
             }
             "HEADS_UP", "THOR_REPLY" -> {
                 ravenReplyBar?.visibility = View.GONE
+                ravenQuickBar?.visibility = View.GONE
                 pctLabelView?.text = "🦅 SILENT HEADS-UP NOTE"
                 pctLabelView?.setTextColor(Color.parseColor("#4ADE80"))
                 progressBar?.visibility = View.GONE
@@ -1578,6 +1581,7 @@ object VikingPopupOverlayManager {
             }
             "APPLIED_UNDO_BAR" -> {
                 ravenReplyBar?.visibility = View.GONE
+                ravenQuickBar?.visibility = View.GONE
                 pctLabelView?.text = "🛡️ UNDO OR KEEP THIS UPGRADE"
                 pctLabelView?.setTextColor(Color.parseColor("#4ADE80"))
                 progressBar?.visibility = View.GONE
@@ -1604,6 +1608,7 @@ object VikingPopupOverlayManager {
             }
             else -> {
                 ravenReplyBar?.visibility = View.GONE
+                ravenQuickBar?.visibility = View.GONE
                 declineBtn?.setTextColor(Color.parseColor("#FECDD3"))
                 declineBtn?.background = makePillDrawable("#4C1D24", "#FB7185", 1, 99, ctx)
                 pctLabelView?.text = "PROGRESS: ${progressPct.coerceIn(0, 100)}%"
@@ -1783,7 +1788,7 @@ object VikingPopupOverlayManager {
         }
         rootCard.addView(progressBar)
 
-        val maxBodyScrollPx = (ctx.resources.displayMetrics.heightPixels * 0.44f).toInt().coerceAtLeast(dp(ctx, 210))
+        val maxBodyScrollPx = (ctx.resources.displayMetrics.heightPixels * 0.54f).toInt().coerceAtLeast(dp(ctx, 260))
         ravenBodyScroll = object : android.widget.ScrollView(ctx) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val cappedSpec = View.MeasureSpec.makeMeasureSpec(maxBodyScrollPx, View.MeasureSpec.AT_MOST)
@@ -1792,7 +1797,14 @@ object VikingPopupOverlayManager {
         }.apply {
             isVerticalScrollBarEnabled = true
             isScrollbarFadingEnabled = false
+            isNestedScrollingEnabled = true
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            setOnTouchListener { v, ev ->
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_MOVE) {
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                false
+            }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1837,6 +1849,62 @@ object VikingPopupOverlayManager {
         bodyScrollInner.addView(ravenLinksContainer)
         ravenBodyScroll?.addView(bodyScrollInner)
         rootCard.addView(ravenBodyScroll)
+
+        // WO-286 Quick Utility Bar (Copy / Share / Replay) with Spring-Loaded Buttons
+        ravenQuickBar = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(ctx, 6)
+            }
+        }
+        fun makeQuickBtn(lbl: String, fill: String, stroke: String, fg: String, onTap: () -> Unit): Button {
+            return Button(ctx).apply {
+                text = lbl
+                isAllCaps = false
+                setTextColor(Color.parseColor(fg))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setPadding(dp(ctx, 8), 0, dp(ctx, 8), 0)
+                background = makePillDrawable(fill, stroke, 1, 99, ctx)
+                layoutParams = LinearLayout.LayoutParams(0, dp(ctx, 32), 1f).apply { marginEnd = dp(ctx, 5) }
+                RavenDispatchUiUtils.applySpringPress(this)
+                setOnClickListener { onTap() }
+            }
+        }
+        ravenQuickBar?.addView(makeQuickBtn("\uD83D\uDCCB Copy", "#111C33", "#475569", "#E2E8F0") {
+            try {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Raven Dispatch", lastRavenMessage))
+                Toast.makeText(ctx, "Copied full Raven Dispatch.", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {}
+        })
+        ravenQuickBar?.addView(makeQuickBtn("\uD83D\uDCE4 Share", "#0B2545", "#38BDF8", "#7DD3FC") {
+            try {
+                val share = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(android.content.Intent.EXTRA_SUBJECT, lastRavenTitle)
+                    putExtra(android.content.Intent.EXTRA_TEXT, "$lastRavenTitle\n\n$lastRavenMessage")
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val chooser = android.content.Intent.createChooser(share, "Share Raven Dispatch").apply {
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(chooser)
+            } catch (_: Exception) {}
+        })
+        ravenQuickBar?.addView(makeQuickBtn("\uD83D\uDD0A Replay", "#1E1B4B", "#A78BFA", "#DDD6FE") {
+            if (lastRavenMessage.isNotBlank()) {
+                RavenCenterActivity.requestCloudVoiceReplay(ctx, lastRavenMessage, null)
+            }
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = 0
+        })
+        rootCard.addView(ravenQuickBar)
 
         // WO-228 Interactive Reply Bar (Text Input + Mic Dictation Toggle + Send)
         ravenReplyBar = LinearLayout(ctx).apply {
@@ -1972,8 +2040,16 @@ object VikingPopupOverlayManager {
         var startRawY = 0f
         var startParamY = 0
 
-        rootCard.setOnTouchListener { v, ev ->
-            val p = popupParams ?: return@setOnTouchListener false
+        undoBtn?.let { RavenDispatchUiUtils.applySpringPress(it) }
+        approveBtn?.let { RavenDispatchUiUtils.applySpringPress(it) }
+        declineBtn?.let { RavenDispatchUiUtils.applySpringPress(it) }
+        ravenReplyMicBtn?.let { RavenDispatchUiUtils.applySpringPress(it) }
+        ravenReplySendBtn?.let { RavenDispatchUiUtils.applySpringPress(it) }
+
+        // WO-286 Scroll Fix: Attach drag/swipe ONLY to swipeHandle & headerRow so ravenBodyScroll scrolls freely!
+        val headerDragListener = View.OnTouchListener { _, ev ->
+            val p = popupParams ?: return@OnTouchListener false
+            val card = rootCard
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     startRawX = ev.rawX
@@ -1985,12 +2061,12 @@ object VikingPopupOverlayManager {
                     val dx = ev.rawX - startRawX
                     val dy = ev.rawY - startRawY
                     if (abs(dx) > deadzonePx && abs(dx) > abs(dy) * 1.3f) {
-                        v.translationX = dx
-                        v.rotation = (dx * 0.025f).coerceIn(-12f, 12f)
-                        v.alpha = (1.0f - (abs(dx) / (deliberateSwipePx * 1.4f))).coerceIn(0.3f, 1.0f)
+                        card.translationX = dx
+                        card.rotation = (dx * 0.025f).coerceIn(-12f, 12f)
+                        card.alpha = (1.0f - (abs(dx) / (deliberateSwipePx * 1.4f))).coerceIn(0.3f, 1.0f)
                     } else if (abs(dy) > deadzonePx) {
                         p.y = (startParamY + dy.toInt()).coerceIn(dp(ctx, 18), dp(ctx, 640))
-                        try { windowManager?.updateViewLayout(v, p) } catch (_: Exception) {}
+                        try { windowManager?.updateViewLayout(card, p) } catch (_: Exception) {}
                     }
                     true
                 }
@@ -2010,13 +2086,15 @@ object VikingPopupOverlayManager {
                             showTemporaryRecallBadge(cleanBase, isForUndo = false)
                         }
                     } else {
-                        v.animate().translationX(0f).rotation(0f).alpha(1.0f).setDuration(180L).start()
+                        card.animate().translationX(0f).rotation(0f).alpha(1.0f).setDuration(180L).start()
                     }
                     true
                 }
                 else -> false
             }
         }
+        swipeHandle.setOnTouchListener(headerDragListener)
+        headerRow.setOnTouchListener(headerDragListener)
 
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY

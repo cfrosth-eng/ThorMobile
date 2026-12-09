@@ -69,6 +69,7 @@ class RavenCenterActivity : AppCompatActivity() {
         const val EXTRA_OPEN_COMPOSE = "open_compose"
         const val EXTRA_SHARED_TEXT = "shared_text"
         const val EXTRA_SHARED_URI = "shared_uri"
+        const val EXTRA_SHARED_URIS = "shared_uris"
         const val EXTRA_SHARED_MIME = "shared_mime"
 
         private const val CLOUD_URL = "https://api.thegodofthunder.com"
@@ -299,14 +300,15 @@ class RavenCenterActivity : AppCompatActivity() {
                     val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts)
                     val maxDim = maxOf(opts.outWidth, opts.outHeight)
-                    if (maxDim > 1800) {
+                    if (maxDim > 1600 || rawBytes.size > 650_000) {
                         var sample = 1
-                        while ((maxDim / sample) > 1800) sample *= 2
+                        while ((maxDim / sample) > 1600) sample *= 2
                         val decOpts = BitmapFactory.Options().apply { inSampleSize = sample }
                         val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decOpts)
                         if (bmp != null) {
                             val bos = ByteArrayOutputStream()
-                            bmp.compress(Bitmap.CompressFormat.JPEG, 88, bos)
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 82, bos)
+                            bmp.recycle()
                             return Pair(Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP), "image/jpeg")
                         }
                     }
@@ -333,11 +335,12 @@ class RavenCenterActivity : AppCompatActivity() {
         fun jsonToEntityStatic(o: JSONObject): RavenMessageEntity {
             val folder = if (o.optString("folder", "RECEIVED").equals("SENT", true)) "SENT" else "RECEIVED"
             val linksArr = o.optJSONArray("links") ?: JSONArray()
+            val attsArr = o.optJSONArray("attachments") ?: JSONArray()
             return RavenMessageEntity(
                 msgId = o.optString("msg_id", "RAVEN_${System.currentTimeMillis()}"),
                 folder = folder,
                 sender = o.optString("sender", if (folder == "SENT") "Boss" else "Thor"),
-                title = o.optString("title", "Raven Message"),
+                title = o.optString("title", "Raven Dispatch"),
                 body = o.optString("body", ""),
                 linksJson = linksArr.toString(),
                 attachmentUri = "",
@@ -348,7 +351,9 @@ class RavenCenterActivity : AppCompatActivity() {
                 timestampMs = o.optLong("timestamp_ms", System.currentTimeMillis()),
                 timestampEt = o.optString("timestamp_et", formatEtNow()),
                 isRead = (folder == "SENT"),
-                syncStatus = "SYNCED"
+                syncStatus = "SYNCED",
+                attachmentsJson = attsArr.toString(),
+                isPinned = false
             )
         }
 
@@ -362,14 +367,34 @@ class RavenCenterActivity : AppCompatActivity() {
                 var flushed = 0
                 for (pm in pending) {
                     try {
+                        val attPayloadArr = JSONArray()
+                        try {
+                            val storedArr = JSONArray(pm.attachmentsJson)
+                            for (ai in 0 until minOf(storedArr.length(), 6)) {
+                                val ao = storedArr.optJSONObject(ai) ?: continue
+                                val aUriStr = ao.optString("uri", "")
+                                val aName = ao.optString("name", "attachment_${ai + 1}")
+                                val aMime = ao.optString("mime_type", "application/octet-stream")
+                                if (aUriStr.isNotEmpty()) {
+                                    val enc = encodeAttachmentBase64Static(app, Uri.parse(aUriStr), aMime)
+                                    if (enc.first.isNotEmpty()) {
+                                        attPayloadArr.put(JSONObject().put("name", aName).put("mime_type", enc.second).put("data_b64", enc.first))
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {}
                         var b64 = ""
                         var mime = pm.attachmentMime
-                        if (pm.attachmentUri.isNotEmpty()) {
+                        if (attPayloadArr.length() == 0 && pm.attachmentUri.isNotEmpty()) {
                             try {
                                 val enc = encodeAttachmentBase64Static(app, Uri.parse(pm.attachmentUri), pm.attachmentMime)
                                 b64 = enc.first
                                 mime = enc.second
                             } catch (_: Exception) {}
+                        } else if (attPayloadArr.length() > 0) {
+                            val firstAtt = attPayloadArr.optJSONObject(0)
+                            b64 = firstAtt?.optString("data_b64", "") ?: ""
+                            mime = firstAtt?.optString("mime_type", pm.attachmentMime) ?: pm.attachmentMime
                         }
                         val req = JSONObject()
                             .put("action", "raven_center")
@@ -380,6 +405,7 @@ class RavenCenterActivity : AppCompatActivity() {
                             .put("attachment_b64", b64)
                             .put("attachment_mime", mime)
                             .put("attachment_name", pm.attachmentName)
+                            .put("attachments", attPayloadArr)
                         val r = sendLedgerWsRpcSync(req, 65L)
                         if (r != null && r.optString("status") == "ok") {
                             val sentObj = r.optJSONObject("sent_entry")
@@ -428,11 +454,12 @@ class RavenCenterActivity : AppCompatActivity() {
         }
     }
 
-    private var activeFolder: String = "RECEIVED"
-    private var selectedAttachmentUri: Uri? = null
-    private var selectedAttachmentName: String = ""
-    private var selectedAttachmentMime: String = ""
+    private data class PendingAttachment(val uri: Uri, val name: String, val mime: String)
 
+    private var activeFolder: String = "ALL"
+    private val selectedAttachments: MutableList<PendingAttachment> = mutableListOf()
+
+    private lateinit var btnTabAll: Button
     private lateinit var btnTabReceived: Button
     private lateinit var btnTabSent: Button
     private lateinit var statusSubTv: TextView
@@ -440,16 +467,28 @@ class RavenCenterActivity : AppCompatActivity() {
     private lateinit var composeDrawer: LinearLayout
     private lateinit var composeSubjectInput: EditText
     private lateinit var composeBodyInput: EditText
-    private lateinit var attachmentChipTv: TextView
+    private lateinit var attachmentStripScroll: HorizontalScrollView
+    private lateinit var attachmentStripRow: LinearLayout
+    private lateinit var attachmentCountTv: TextView
     private lateinit var btnSendRaven: Button
+    private var ravenFlightBanner: RavenDispatchUiUtils.FlyingRavenBannerView? = null
     private var localTts: TextToSpeech? = null
 
-    private val pickAttachmentLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) {
-            try {
-                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: Exception) {}
-            attachUriToComposer(uri, contentResolver.getType(uri) ?: "application/octet-stream")
+    private val pickAttachmentsLauncher = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            var added = 0
+            for (u in uris) {
+                if (selectedAttachments.size >= 6) break
+                try {
+                    contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: Exception) {}
+                if (addAttachmentUriToComposer(u, contentResolver.getType(u) ?: "application/octet-stream")) {
+                    added++
+                }
+            }
+            if (uris.size > added && selectedAttachments.size >= 6) {
+                Toast.makeText(this, "Max 6 attachments per Raven Dispatch (first 6 attached).", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -465,39 +504,70 @@ class RavenCenterActivity : AppCompatActivity() {
             }
         }
 
-        activeFolder = intent?.getStringExtra(EXTRA_INITIAL_FOLDER) ?: "RECEIVED"
+        activeFolder = intent?.getStringExtra(EXTRA_INITIAL_FOLDER) ?: "ALL"
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#040812"))
-            setPadding(dp(14), dp(14), dp(14), dp(14))
+            setPadding(dp(12), dp(12), dp(12), dp(10))
         }
 
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = pillBg("#0C1629", "#F5B942", 2, 20)
-            setPadding(dp(10), dp(10), dp(12), dp(10))
+        val topBannerFrame = FrameLayout(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#10203D"), Color.parseColor("#081020"))
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(2), Color.parseColor("#F5B942"))
+            }
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(20).toFloat())
+                }
+            }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(10) }
         }
 
+        ravenFlightBanner = RavenDispatchUiUtils.FlyingRavenBannerView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                dp(78)
+            )
+        }
+        topBannerFrame.addView(ravenFlightBanner)
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
         val backBtn = Button(this).apply {
-            text = "← Hub"
+            text = "\u2190 Hub"
             isAllCaps = false
             setTextColor(Color.parseColor("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
-            background = pillBg("#1E293B", "#475569", 1, 14)
-            layoutParams = LinearLayout.LayoutParams(dp(64), dp(38)).apply { marginEnd = dp(8) }
+            background = pillBg("#16233B", "#475569", 1, 14)
+            layoutParams = LinearLayout.LayoutParams(dp(62), dp(38)).apply { marginEnd = dp(8) }
+            RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener { finish() }
         }
         topBar.addView(backBtn)
 
         topBar.addView(buildRavenPedestalBadge().apply {
-            layoutParams = LinearLayout.LayoutParams(dp(46), dp(56)).apply { marginEnd = dp(10) }
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(54)).apply { marginEnd = dp(10) }
+            RavenDispatchUiUtils.applySpringPress(this)
+            setOnClickListener { ravenFlightBanner?.triggerSwoop() }
         })
 
         val titleCol = LinearLayout(this).apply {
@@ -505,13 +575,14 @@ class RavenCenterActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(this).apply {
-            text = "RAVEN MESSAGING CENTER"
+            text = "RAVEN DISPATCH"
             setTextColor(Color.parseColor("#FDE047"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.05f
         })
         statusSubTv = TextView(this).apply {
-            text = "Received & Sent Vault • Offline Ready"
+            text = "\u16BA\u16B1 Sovereign Comms \u2022 Offline Ready"
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
         }
@@ -519,17 +590,19 @@ class RavenCenterActivity : AppCompatActivity() {
         topBar.addView(titleCol)
 
         val newMsgBtn = Button(this).apply {
-            text = "✉ New"
+            text = "\u2709 New"
             isAllCaps = false
             setTextColor(Color.parseColor("#04120A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
             background = pillBg("#4ADE80", "#FDE047", 2, 99)
-            layoutParams = LinearLayout.LayoutParams(dp(78), dp(40))
+            layoutParams = LinearLayout.LayoutParams(dp(76), dp(38))
+            RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener { toggleComposeDrawer(forceOpen = null) }
         }
         topBar.addView(newMsgBtn)
-        root.addView(topBar)
+        topBannerFrame.addView(topBar)
+        root.addView(topBannerFrame)
 
         composeDrawer = buildComposeDrawer()
         root.addView(composeDrawer)
@@ -540,15 +613,32 @@ class RavenCenterActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
+            ).apply { bottomMargin = dp(8) }
         }
 
-        btnTabReceived = Button(this).apply {
-            text = "📥 Received (0)"
+        btnTabAll = Button(this).apply {
+            text = "All"
             isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+            setPadding(dp(4), 0, dp(4), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 0.85f).apply { marginEnd = dp(5) }
+            RavenDispatchUiUtils.applySpringPress(this)
+            setOnClickListener {
+                activeFolder = "ALL"
+                refreshLocalFolderView()
+            }
+        }
+        folderRow.addView(btnTabAll)
+
+        btnTabReceived = Button(this).apply {
+            text = "Inbox"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(4), 0, dp(4), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1.15f).apply { marginEnd = dp(5) }
+            RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener {
                 activeFolder = "RECEIVED"
                 refreshLocalFolderView()
@@ -557,11 +647,13 @@ class RavenCenterActivity : AppCompatActivity() {
         folderRow.addView(btnTabReceived)
 
         btnTabSent = Button(this).apply {
-            text = "📤 Sent (0)"
+            text = "Sent"
             isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(6) }
+            setPadding(dp(4), 0, dp(4), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 0.9f).apply { marginEnd = dp(5) }
+            RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener {
                 activeFolder = "SENT"
                 refreshLocalFolderView()
@@ -570,31 +662,34 @@ class RavenCenterActivity : AppCompatActivity() {
         folderRow.addView(btnTabSent)
 
         val btnSync = Button(this).apply {
-            text = "⟳"
+            text = "\u27F3"
             isAllCaps = false
             setTextColor(Color.parseColor("#38BDF8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
             background = pillBg("#0F172A", "#38BDF8", 1, 14)
-            layoutParams = LinearLayout.LayoutParams(dp(46), dp(42))
-            setOnClickListener { syncWithCloudAndFlushOfflineQueue(showToast = true) }
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(40))
+            RavenDispatchUiUtils.applySpringPress(this)
+            setOnClickListener {
+                ravenFlightBanner?.triggerSwoop()
+                syncWithCloudAndFlushOfflineQueue(showToast = true)
+            }
         }
         folderRow.addView(btnSync)
         root.addView(folderRow)
 
-        // WO-234 Search Bar Row
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = pillBg("#0B1324", "#334155", 1, 14)
-            setPadding(dp(10), dp(4), dp(6), dp(4))
+            setPadding(dp(10), dp(3), dp(6), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
         }
         searchInput = EditText(this).apply {
-            hint = "🔍 Search Ravens (title, text, links, files)..."
+            hint = "\uD83D\uDD0D Search Dispatches (title, text, links, files)..."
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.parseColor("#F8FAFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -613,13 +708,14 @@ class RavenCenterActivity : AppCompatActivity() {
         }
         searchRow.addView(searchInput)
         val btnClearSearch = Button(this).apply {
-            text = "✕"
+            text = "\u2715"
             isAllCaps = false
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(0, 0, 0, 0)
             background = pillBg("#1E293B", "#475569", 1, 99)
             layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+            RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener {
                 searchInput?.setText("")
                 searchQuery = ""
@@ -629,7 +725,6 @@ class RavenCenterActivity : AppCompatActivity() {
         searchRow.addView(btnClearSearch)
         root.addView(searchRow)
 
-        // WO-234 Category Triage Chips + Mark All Read
         val chipScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
@@ -643,10 +738,11 @@ class RavenCenterActivity : AppCompatActivity() {
         }
         val chipDefs = listOf(
             "ALL" to "All",
-            "UNREAD" to "● Unread",
-            "ALERTS" to "🔧 Alerts/OBD",
-            "LINKS" to "🔗 Links",
-            "FILES" to "📎 Files"
+            "PINNED" to "\u2605 Pinned",
+            "UNREAD" to "\u25CF Unread",
+            "ALERTS" to "\uD83D\uDD27 Alerts/OBD",
+            "LINKS" to "\uD83D\uDD17 Links",
+            "FILES" to "\uD83D\uDCCE Files"
         )
         filterChipButtons.clear()
         for ((key, lbl) in chipDefs) {
@@ -662,6 +758,7 @@ class RavenCenterActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     dp(32)
                 ).apply { marginEnd = dp(6) }
+                RavenDispatchUiUtils.applySpringPress(this)
                 setOnClickListener {
                     activeCategoryFilter = key
                     refreshLocalFolderView()
@@ -671,7 +768,7 @@ class RavenCenterActivity : AppCompatActivity() {
             chipRow.addView(cb)
         }
         btnMarkAllRead = Button(this).apply {
-            text = "✓ Read All"
+            text = "\u2713 Read All"
             isAllCaps = false
             setTextColor(Color.parseColor("#86EFAC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -685,6 +782,7 @@ class RavenCenterActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(32)
             )
+            RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener {
                 bgIo.execute {
                     val dao = ThorDatabase.getDatabase(applicationContext).ravenMessageDao()
@@ -693,7 +791,7 @@ class RavenCenterActivity : AppCompatActivity() {
                     }
                     runOnUiThread {
                         refreshLocalFolderView()
-                        Toast.makeText(this@RavenCenterActivity, "All Ravens marked read.", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this@RavenCenterActivity, "All Dispatches marked read.", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -722,6 +820,7 @@ class RavenCenterActivity : AppCompatActivity() {
         handleIncomingShareExtras(intent)
         refreshLocalFolderView()
         syncWithCloudAndFlushOfflineQueue(showToast = false)
+        ravenFlightBanner?.triggerSwoop()
     }
 
     override fun onDestroy() {
@@ -779,15 +878,19 @@ class RavenCenterActivity : AppCompatActivity() {
         val forceCompose = srcIntent.getBooleanExtra(EXTRA_OPEN_COMPOSE, false)
         val sharedTxt = srcIntent.getStringExtra(EXTRA_SHARED_TEXT) ?: ""
         val sharedUriStr = srcIntent.getStringExtra(EXTRA_SHARED_URI) ?: ""
+        val sharedUris = srcIntent.getStringArrayListExtra(EXTRA_SHARED_URIS) ?: arrayListOf()
         val sharedMime = srcIntent.getStringExtra(EXTRA_SHARED_MIME) ?: ""
-        if (forceCompose || sharedTxt.isNotEmpty() || sharedUriStr.isNotEmpty()) {
+        if (forceCompose || sharedTxt.isNotEmpty() || sharedUriStr.isNotEmpty() || sharedUris.isNotEmpty()) {
             toggleComposeDrawer(forceOpen = true)
             if (sharedTxt.isNotEmpty()) {
                 composeBodyInput.setText(sharedTxt)
             }
-            if (sharedUriStr.isNotEmpty()) {
+            val mergedUris = LinkedHashSet<String>()
+            if (sharedUriStr.isNotEmpty()) mergedUris.add(sharedUriStr)
+            mergedUris.addAll(sharedUris)
+            for (uStr in mergedUris.take(6)) {
                 try {
-                    attachUriToComposer(Uri.parse(sharedUriStr), sharedMime.ifBlank { "image/*" })
+                    addAttachmentUriToComposer(Uri.parse(uStr), sharedMime.ifBlank { "image/*" })
                 } catch (_: Exception) {}
             }
         }
@@ -802,7 +905,7 @@ class RavenCenterActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
+            ).apply { bottomMargin = dp(10) }
 
             val hdr = LinearLayout(this@RavenCenterActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -816,11 +919,12 @@ class RavenCenterActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
             hdr.addView(Button(this@RavenCenterActivity).apply {
-                text = "✕"
+                text = "\u2715"
                 isAllCaps = false
                 setTextColor(Color.parseColor("#FDA4AF"))
                 background = pillBg("#311018", "#FB7185", 1, 99)
                 layoutParams = LinearLayout.LayoutParams(dp(36), dp(32))
+                RavenDispatchUiUtils.applySpringPress(this)
                 setOnClickListener { toggleComposeDrawer(forceOpen = false) }
             })
             addView(hdr)
@@ -856,22 +960,29 @@ class RavenCenterActivity : AppCompatActivity() {
             }
             addView(composeBodyInput)
 
-            attachmentChipTv = TextView(this@RavenCenterActivity).apply {
+            attachmentCountTv = TextView(this@RavenCenterActivity).apply {
                 visibility = View.GONE
                 setTextColor(Color.parseColor("#FDE047"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                background = pillBg("#1F2937", "#F5B942", 1, 10)
-                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(2), dp(8), dp(2), dp(2))
+            }
+            addView(attachmentCountTv)
+
+            attachmentStripScroll = HorizontalScrollView(this@RavenCenterActivity).apply {
+                visibility = View.GONE
+                isHorizontalScrollBarEnabled = false
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(8) }
-                setOnClickListener {
-                    clearComposerAttachment()
-                    Toast.makeText(this@RavenCenterActivity, "Attachment removed", Toast.LENGTH_SHORT).show()
-                }
+                ).apply { topMargin = dp(4) }
             }
-            addView(attachmentChipTv)
+            attachmentStripRow = LinearLayout(this@RavenCenterActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            attachmentStripScroll.addView(attachmentStripRow)
+            addView(attachmentStripScroll)
 
             val actionBarRow = LinearLayout(this@RavenCenterActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -883,40 +994,48 @@ class RavenCenterActivity : AppCompatActivity() {
             }
 
             val plusAttachBtn = Button(this@RavenCenterActivity).apply {
-                text = "＋ Add File / Photo / Video"
+                text = "+ Add Files (Up to 6)"
                 isAllCaps = false
                 setTextColor(Color.parseColor("#FDE047"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 typeface = Typeface.DEFAULT_BOLD
                 background = pillBg("#172554", "#F5B942", 2, 99)
-                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1.15f).apply { marginEnd = dp(8) }
+                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1.18f).apply { marginEnd = dp(6) }
+                RavenDispatchUiUtils.applySpringPress(this)
                 setOnClickListener {
-                    pickAttachmentLauncher.launch(arrayOf("*/*"))
+                    if (selectedAttachments.size >= 6) {
+                        Toast.makeText(this@RavenCenterActivity, "Already at 6 attachments max - tap X on a thumbnail to swap.", Toast.LENGTH_SHORT).show()
+                    } else {
+                        pickAttachmentsLauncher.launch(arrayOf("*/*"))
+                    }
                 }
             }
             actionBarRow.addView(plusAttachBtn)
 
-            btnSendRaven = Button(this@RavenCenterActivity).apply {
-                text = "🦅 Send to Thor"
-                isAllCaps = false
-                setTextColor(Color.parseColor("#04120A"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                typeface = Typeface.DEFAULT_BOLD
-                background = pillBg("#4ADE80", "#FDE047", 2, 99)
-                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
-                setOnClickListener { dispatchComposedMessage() }
-            }
             composeMicBtn = Button(this@RavenCenterActivity).apply {
-                text = "🎤"
+                text = "\uD83C\uDFA4"
                 isAllCaps = false
                 setTextColor(Color.parseColor("#FDE047"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 setPadding(0, 0, 0, 0)
                 background = pillBg("#13203B", "#F5B942", 1, 14)
-                layoutParams = LinearLayout.LayoutParams(dp(46), dp(42)).apply { marginEnd = dp(8) }
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(42)).apply { marginEnd = dp(6) }
+                RavenDispatchUiUtils.applySpringPress(this)
                 setOnClickListener { toggleComposeMic() }
             }
             actionBarRow.addView(composeMicBtn)
+
+            btnSendRaven = Button(this@RavenCenterActivity).apply {
+                text = "\uD83E\uDD85 Dispatch"
+                isAllCaps = false
+                setTextColor(Color.parseColor("#04120A"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                background = pillBg("#4ADE80", "#FDE047", 2, 99)
+                layoutParams = LinearLayout.LayoutParams(0, dp(42), 0.95f)
+                RavenDispatchUiUtils.applySpringPress(this)
+                setOnClickListener { dispatchComposedMessage() }
+            }
             actionBarRow.addView(btnSendRaven)
             addView(actionBarRow)
         }
@@ -927,9 +1046,7 @@ class RavenCenterActivity : AppCompatActivity() {
         composeDrawer.visibility = if (show) View.VISIBLE else View.GONE
     }
 
-    private fun attachUriToComposer(uri: Uri, fallbackMime: String) {
-        selectedAttachmentUri = uri
-        selectedAttachmentMime = contentResolver.getType(uri) ?: fallbackMime
+    private fun resolveDisplayName(uri: Uri): String {
         var dispName = "attachment"
         try {
             contentResolver.query(uri, null, null, null, null)?.use { cursor ->
@@ -939,21 +1056,115 @@ class RavenCenterActivity : AppCompatActivity() {
                 }
             }
         } catch (_: Exception) {}
-        selectedAttachmentName = dispName
-        val badgeType = when {
-            selectedAttachmentMime.startsWith("image/") -> "🖼 Image/Screenshot"
-            selectedAttachmentMime.startsWith("video/") -> "🎬 Video (48h Cloud Stage)"
-            else -> "📎 File"
-        }
-        attachmentChipTv.text = "$badgeType: $dispName  (Tap to remove)"
-        attachmentChipTv.visibility = View.VISIBLE
+        return dispName
     }
 
-    private fun clearComposerAttachment() {
-        selectedAttachmentUri = null
-        selectedAttachmentName = ""
-        selectedAttachmentMime = ""
-        attachmentChipTv.visibility = View.GONE
+    private fun addAttachmentUriToComposer(uri: Uri, fallbackMime: String): Boolean {
+        if (selectedAttachments.size >= 6) return false
+        if (selectedAttachments.any { it.uri == uri }) return false
+        val mime = contentResolver.getType(uri) ?: fallbackMime
+        val dispName = resolveDisplayName(uri)
+        selectedAttachments.add(PendingAttachment(uri, dispName, mime))
+        renderComposerAttachmentStrip()
+        return true
+    }
+
+    private fun clearComposerAttachments() {
+        selectedAttachments.clear()
+        renderComposerAttachmentStrip()
+    }
+
+    private fun decodeSmallThumbnail(uri: Uri, targetPx: Int): android.graphics.Bitmap? {
+        return try {
+            val raw = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
+            var sample = 1
+            val maxD = maxOf(opts.outWidth, opts.outHeight)
+            while ((maxD / sample) > targetPx * 2) sample *= 2
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, BitmapFactory.Options().apply { inSampleSize = sample })
+        } catch (_: Exception) { null }
+    }
+
+    private fun renderComposerAttachmentStrip() {
+        attachmentStripRow.removeAllViews()
+        if (selectedAttachments.isEmpty()) {
+            attachmentCountTv.visibility = View.GONE
+            attachmentStripScroll.visibility = View.GONE
+            return
+        }
+        attachmentCountTv.text = "\uD83D\uDCCE ${selectedAttachments.size} / 6 Attached (tap \u2715 to remove)"
+        attachmentCountTv.visibility = View.VISIBLE
+        attachmentStripScroll.visibility = View.VISIBLE
+
+        for (idx in selectedAttachments.indices) {
+            val att = selectedAttachments[idx]
+            val card = FrameLayout(this).apply {
+                background = pillBg("#091326", "#F5B942", 1, 12)
+                layoutParams = LinearLayout.LayoutParams(dp(84), dp(84)).apply { marginEnd = dp(8) }
+            }
+            if (att.mime.startsWith("image/")) {
+                val bmp = decodeSmallThumbnail(att.uri, dp(80))
+                if (bmp != null) {
+                    card.addView(ImageView(this).apply {
+                        setImageBitmap(bmp)
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        clipToOutline = true
+                        outlineProvider = object : ViewOutlineProvider() {
+                            override fun getOutline(view: View, outline: Outline) {
+                                outline.setRoundRect(0, 0, view.width, view.height, dp(11).toFloat())
+                            }
+                        }
+                        layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+                    })
+                }
+            }
+            if (!att.mime.startsWith("image/") || card.childCount == 0) {
+                val iconTxt = when {
+                    att.mime.startsWith("video/") -> "\uD83C\uDFAC"
+                    att.mime.contains("pdf") -> "\uD83D\uDCC4"
+                    else -> "\uD83D\uDCCE"
+                }
+                val fileCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    setPadding(dp(4), dp(4), dp(4), dp(4))
+                    layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+                }
+                fileCol.addView(TextView(this).apply {
+                    text = iconTxt
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                    gravity = Gravity.CENTER
+                })
+                fileCol.addView(TextView(this).apply {
+                    text = att.name.take(12)
+                    setTextColor(Color.parseColor("#E2E8F0"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER
+                })
+                card.addView(fileCol)
+            }
+            val rmBtn = TextView(this).apply {
+                text = "\u2715"
+                setTextColor(Color.parseColor("#FFFFFF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                background = pillBg("#B91C1C", "#FCA5A5", 1, 99)
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.TOP or Gravity.END).apply {
+                    topMargin = dp(3)
+                    marginEnd = dp(3)
+                }
+                setOnClickListener {
+                    selectedAttachments.removeAll { it.uri == att.uri }
+                    renderComposerAttachmentStrip()
+                }
+            }
+            card.addView(rmBtn)
+            attachmentStripRow.addView(card)
+        }
     }
 
     private fun encodeAttachmentBase64(uri: Uri, mime: String): Pair<String, String> =
@@ -962,28 +1173,40 @@ class RavenCenterActivity : AppCompatActivity() {
     private fun dispatchComposedMessage() {
         val subjRaw = composeSubjectInput.text?.toString()?.trim() ?: ""
         val bodyRaw = composeBodyInput.text?.toString()?.trim() ?: ""
-        val attUri = selectedAttachmentUri
-        val attName = selectedAttachmentName
-        val attMime = selectedAttachmentMime
+        val batch = selectedAttachments.toList()
 
-        if (bodyRaw.isEmpty() && attUri == null) {
-            Toast.makeText(this, "Enter a message or tap + to attach a file first, Boss.", Toast.LENGTH_SHORT).show()
+        if (bodyRaw.isEmpty() && batch.isEmpty()) {
+            Toast.makeText(this, "Enter a message or tap + Add Files first, Boss.", Toast.LENGTH_SHORT).show()
             return
         }
 
         val msgId = "SENT_${System.currentTimeMillis()}"
+        val namesJoined = batch.joinToString(", ") { it.name }
+        val firstAtt = batch.firstOrNull()
         val effectiveTitle = when {
             subjRaw.isNotEmpty() -> subjRaw
-            attName.isNotEmpty() && bodyRaw.isEmpty() -> "Attachment: $attName"
+            batch.size > 1 && bodyRaw.isEmpty() -> "Attachments (${batch.size}): ${namesJoined.take(38)}"
+            firstAtt != null && bodyRaw.isEmpty() -> "Attachment: ${firstAtt.name}"
             else -> bodyRaw.take(48)
         }
 
+        val storedMetaArr = JSONArray()
+        for (a in batch) {
+            storedMetaArr.put(
+                JSONObject()
+                    .put("uri", a.uri.toString())
+                    .put("name", a.name)
+                    .put("mime_type", a.mime)
+            )
+        }
+
         btnSendRaven.isEnabled = false
-        btnSendRaven.text = "Sending..."
+        btnSendRaven.text = "Flying..."
+        ravenFlightBanner?.triggerSwoop()
 
         composeSubjectInput.setText("")
         composeBodyInput.setText("")
-        clearComposerAttachment()
+        clearComposerAttachments()
         toggleComposeDrawer(forceOpen = false)
 
         bgIo.execute {
@@ -993,29 +1216,42 @@ class RavenCenterActivity : AppCompatActivity() {
                 folder = "SENT",
                 sender = "Boss",
                 title = effectiveTitle,
-                body = if (bodyRaw.isNotEmpty()) bodyRaw else "[Attached $attName]",
-                attachmentUri = attUri?.toString() ?: "",
-                attachmentName = attName,
-                attachmentMime = attMime,
+                body = if (bodyRaw.isNotEmpty()) bodyRaw else "[Attached ${batch.size} file(s): $namesJoined]",
+                attachmentUri = firstAtt?.uri?.toString() ?: "",
+                attachmentName = namesJoined,
+                attachmentMime = firstAtt?.mime ?: "",
                 timestampMs = System.currentTimeMillis(),
                 timestampEt = formatEtNow(),
                 isRead = true,
-                syncStatus = "QUEUED_OFFLINE"
+                syncStatus = "QUEUED_OFFLINE",
+                attachmentsJson = storedMetaArr.toString(),
+                isPinned = false
             )
             dao.upsert(localSent)
 
             runOnUiThread {
-                activeFolder = "SENT"
+                if (activeFolder == "RECEIVED") activeFolder = "ALL"
                 refreshLocalFolderView()
             }
 
-            var b64Data = ""
-            var finalMime = attMime
-            if (attUri != null) {
+            val wireAtts = JSONArray()
+            var firstB64 = ""
+            var firstMime = firstAtt?.mime ?: ""
+            for ((idx, att) in batch.withIndex()) {
                 try {
-                    val enc = encodeAttachmentBase64(attUri, attMime)
-                    b64Data = enc.first
-                    finalMime = enc.second
+                    val enc = encodeAttachmentBase64(att.uri, att.mime)
+                    if (enc.first.isNotEmpty()) {
+                        wireAtts.put(
+                            JSONObject()
+                                .put("name", att.name)
+                                .put("mime_type", enc.second)
+                                .put("data_b64", enc.first)
+                        )
+                        if (idx == 0) {
+                            firstB64 = enc.first
+                            firstMime = enc.second
+                        }
+                    }
                 } catch (_: Exception) {}
             }
 
@@ -1025,11 +1261,12 @@ class RavenCenterActivity : AppCompatActivity() {
                 .put("client_msg_id", msgId)
                 .put("title", effectiveTitle)
                 .put("message", bodyRaw)
-                .put("attachment_b64", b64Data)
-                .put("attachment_mime", finalMime)
-                .put("attachment_name", attName)
+                .put("attachment_b64", firstB64)
+                .put("attachment_mime", firstMime)
+                .put("attachment_name", namesJoined)
+                .put("attachments", wireAtts)
 
-            val resp = sendLedgerWsRpcSync(req, 65L)
+            val resp = sendLedgerWsRpcSync(req, 75L)
             if (resp != null && resp.optString("status") == "ok") {
                 val sentObj = resp.optJSONObject("sent_entry")
                 dao.upsert(
@@ -1045,17 +1282,17 @@ class RavenCenterActivity : AppCompatActivity() {
                 }
                 runOnUiThread {
                     btnSendRaven.isEnabled = true
-                    btnSendRaven.text = "🦅 Send to Thor"
-                    activeFolder = "RECEIVED"
+                    btnSendRaven.text = "\uD83E\uDD85 Dispatch"
+                    ravenFlightBanner?.triggerSwoop()
                     refreshLocalFolderView()
-                    Toast.makeText(this, "Raven reply received from Thor!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Raven Dispatch reply received from Thor!", Toast.LENGTH_SHORT).show()
                 }
             } else {
                 runOnUiThread {
                     btnSendRaven.isEnabled = true
-                    btnSendRaven.text = "🦅 Send to Thor"
+                    btnSendRaven.text = "\uD83E\uDD85 Dispatch"
                     refreshLocalFolderView()
-                    Toast.makeText(this, "Saved in Sent (Offline Queue — will auto-send on signal).", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Saved offline - will auto-dispatch when signal returns.", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -1081,7 +1318,9 @@ class RavenCenterActivity : AppCompatActivity() {
                     val merged = if (prev != null) {
                         incoming.copy(
                             isRead = prev.isRead || incoming.isRead,
-                            attachmentUri = prev.attachmentUri.ifEmpty { incoming.attachmentUri }
+                            isPinned = prev.isPinned,
+                            attachmentUri = prev.attachmentUri.ifEmpty { incoming.attachmentUri },
+                            attachmentsJson = if (prev.attachmentsJson.length > 4) prev.attachmentsJson else incoming.attachmentsJson
                         )
                     } else {
                         incoming
@@ -1089,14 +1328,14 @@ class RavenCenterActivity : AppCompatActivity() {
                     dao.upsert(merged)
                 }
                 runOnUiThread {
-                    statusSubTv.text = "Synced Live with Cloud & Offline SQLite Vault"
+                    statusSubTv.text = "\u16BA\u16B1 Synced Live \u2022 Sovereign Vault"
                     refreshLocalFolderView()
-                    if (showToast) Toast.makeText(this, "Raven folders synced!", Toast.LENGTH_SHORT).show()
+                    if (showToast) Toast.makeText(this, "Raven Dispatch synced!", Toast.LENGTH_SHORT).show()
                 }
             } else if (showToast) {
                 runOnUiThread {
-                    statusSubTv.text = "Offline Dead-Zone Mode • Showing Cached SQLite Vault"
-                    Toast.makeText(this, "Offline — showing local SQLite Raven vault.", Toast.LENGTH_SHORT).show()
+                    statusSubTv.text = "Offline Dead-Zone \u2022 Cached Vault"
+                    Toast.makeText(this, "Offline - showing cached Raven Dispatch vault.", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -1108,15 +1347,21 @@ class RavenCenterActivity : AppCompatActivity() {
             val recvCount = dao.getCountByFolder("RECEIVED")
             val unreadCount = dao.getUnreadReceivedCount()
             val sentCount = dao.getCountByFolder("SENT")
-            val allFolderItems = dao.getMessagesByFolder(activeFolder)
+            val totalCount = recvCount + sentCount
+            val allFolderItems = when (activeFolder) {
+                "RECEIVED" -> dao.getMessagesByFolder("RECEIVED")
+                "SENT" -> dao.getMessagesByFolder("SENT")
+                else -> dao.getAllMessages()
+            }
             val alertRx = Regex("\\b(obd|dtc|alert|warning|fault|battery|tpms|brake|engine|guard|backup|error|fail|check engine)\\b", RegexOption.IGNORE_CASE)
             val qLow = searchQuery.lowercase()
             val items = allFolderItems.filter { it ->
                 val catOk = when (activeCategoryFilter) {
+                    "PINNED" -> it.isPinned
                     "UNREAD" -> !it.isRead
                     "ALERTS" -> alertRx.containsMatchIn(it.title) || alertRx.containsMatchIn(it.body)
                     "LINKS" -> it.linksJson.length > 4 || it.body.contains("http://", true) || it.body.contains("https://", true)
-                    "FILES" -> it.attachmentName.isNotBlank()
+                    "FILES" -> it.attachmentName.isNotBlank() || it.attachmentsJson.length > 4
                     else -> true
                 }
                 val qOk = qLow.isEmpty() ||
@@ -1128,33 +1373,37 @@ class RavenCenterActivity : AppCompatActivity() {
             }
 
             runOnUiThread {
-                val recvLabel = if (unreadCount > 0) "📥 Received ($unreadCount new / $recvCount)" else "📥 Received ($recvCount)"
-                btnTabReceived.text = recvLabel
-                btnTabSent.text = "📤 Sent ($sentCount)"
+                btnTabAll.text = "All ($totalCount)"
+                btnTabReceived.text = if (unreadCount > 0) "Inbox ($unreadCount new)" else "Inbox ($recvCount)"
+                btnTabSent.text = "Sent ($sentCount)"
 
+                val isAll = (activeFolder == "ALL")
                 val isRecv = (activeFolder == "RECEIVED")
-                btnTabReceived.background = pillBg(if (isRecv) "#F5B942" else "#0F172A", "#F5B942", 2, 14)
+                val isSent = (activeFolder == "SENT")
+
+                btnTabAll.background = pillBg(if (isAll) "#A855F7" else "#0F172A", "#C084FC", if (isAll) 2 else 1, 14)
+                btnTabAll.setTextColor(Color.parseColor(if (isAll) "#FFFFFF" else "#D8B4FE"))
+
+                btnTabReceived.background = pillBg(if (isRecv) "#F5B942" else "#0F172A", "#F5B942", if (isRecv) 2 else 1, 14)
                 btnTabReceived.setTextColor(Color.parseColor(if (isRecv) "#050811" else "#FDE047"))
 
-                btnTabSent.background = pillBg(if (!isRecv) "#38BDF8" else "#0F172A", "#38BDF8", 2, 14)
-                btnTabSent.setTextColor(Color.parseColor(if (!isRecv) "#050811" else "#7DD3FC"))
+                btnTabSent.background = pillBg(if (isSent) "#38BDF8" else "#0F172A", "#38BDF8", if (isSent) 2 else 1, 14)
+                btnTabSent.setTextColor(Color.parseColor(if (isSent) "#050811" else "#7DD3FC"))
 
                 for ((k, btn) in filterChipButtons) {
                     val active = (k == activeCategoryFilter)
                     btn.background = pillBg(if (active) "#F5B942" else "#0F172A", if (active) "#FDE047" else "#334155", if (active) 2 else 1, 99)
                     btn.setTextColor(Color.parseColor(if (active) "#050811" else "#CBD5E1"))
                 }
-                btnMarkAllRead?.visibility = if (isRecv && unreadCount > 0) View.VISIBLE else View.GONE
+                btnMarkAllRead?.visibility = if (unreadCount > 0) View.VISIBLE else View.GONE
 
                 listContainer.removeAllViews()
                 if (items.isEmpty()) {
                     listContainer.addView(TextView(this).apply {
                         text = if (qLow.isNotEmpty() || activeCategoryFilter != "ALL") {
-                            "No Ravens match your current search/filter.\nTap 'All' or clear search to view all ${allFolderItems.size} messages."
-                        } else if (isRecv) {
-                            "No Received Ravens yet.\nAsk Thor by voice to 'send me a Raven card' or tap ✉ New above to message Thor."
+                            "No Dispatches match your current search/filter.\nTap 'All' or clear search to view all ${allFolderItems.size} messages."
                         } else {
-                            "No Sent dispatches yet.\nTap ✉ New above (and ＋ to attach screenshots, photos, videos, or files) to message Thor."
+                            "No Raven Dispatches yet.\nAsk Thor by voice to send a Raven or tap \u2709 New above to message Thor."
                         }
                         setTextColor(Color.parseColor("#94A3B8"))
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
@@ -1170,105 +1419,194 @@ class RavenCenterActivity : AppCompatActivity() {
         }
     }
 
+    private fun countItemAttachments(item: RavenMessageEntity): Int {
+        try {
+            val arr = JSONArray(item.attachmentsJson)
+            if (arr.length() > 0) return arr.length()
+        } catch (_: Exception) {}
+        return if (item.attachmentName.isNotBlank()) 1 else 0
+    }
+
     private fun buildMessageRowCard(item: RavenMessageEntity): LinearLayout {
         val isUnread = (item.folder == "RECEIVED" && !item.isRead)
-        val borderHex = when {
+        val isLiveCall = item.title.contains("LIVE CALL", true) || item.body.contains("[LIVE CALL]", true)
+        val accentHex = when {
+            isLiveCall -> "#10B981"
             item.syncStatus == "QUEUED_OFFLINE" -> "#FB923C"
+            item.isPinned -> "#F59E0B"
             isUnread -> "#FDE047"
             item.folder == "SENT" -> "#38BDF8"
             else -> "#334155"
         }
-        val bgHex = if (isUnread) "#13203B" else "#0B1324"
+        val bgHex = if (isUnread) "#11203B" else "#0A1222"
 
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = pillBg(bgHex, borderHex, if (isUnread) 2 else 1, 16)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = pillBg(bgHex, accentHex, if (isUnread || item.isPinned || isLiveCall) 2 else 1, 16)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(10) }
+            RavenDispatchUiUtils.applySpringPress(this, 0.985f)
+            setOnClickListener { openMessageDetailModal(item) }
+        }
 
-            val metaRow = LinearLayout(this@RavenCenterActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+        outer.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor(accentHex))
+            layoutParams = LinearLayout.LayoutParams(dp(4), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                topMargin = dp(10)
+                bottomMargin = dp(10)
+                marginStart = dp(4)
             }
-            metaRow.addView(TextView(this@RavenCenterActivity).apply {
-                val badge = when {
-                    item.syncStatus == "QUEUED_OFFLINE" -> "⏳ QUEUED • "
-                    isUnread -> "● NEW • "
-                    else -> ""
-                }
-                text = "$badge${if (item.folder == "SENT") "To: Thor" else "From: ${item.sender}"}"
-                setTextColor(Color.parseColor(if (item.folder == "SENT") "#7DD3FC" else "#FDE047"))
+        })
+
+        val contentCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(11), dp(13), dp(11))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val metaRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        metaRow.addView(TextView(this).apply {
+            val badges = buildString {
+                if (isLiveCall) append("\uD83D\uDCDE LIVE CALL \u2022 ")
+                if (item.isPinned) append("\u2605 ")
+                if (item.syncStatus == "QUEUED_OFFLINE") append("\u23F3 QUEUED \u2022 ")
+                else if (isUnread) append("\u25CF NEW \u2022 ")
+            }
+            text = "$badges${if (item.folder == "SENT") "You \u2192 Thor" else "Thor \u2192 You"}"
+            setTextColor(Color.parseColor(if (item.folder == "SENT") "#7DD3FC" else "#FDE047"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        metaRow.addView(TextView(this).apply {
+            text = item.timestampEt.ifBlank { formatEtNow(item.timestampMs) }
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        })
+        contentCol.addView(metaRow)
+
+        contentCol.addView(TextView(this).apply {
+            text = item.title
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(3), 0, dp(3))
+        })
+
+        val attCount = countItemAttachments(item)
+        if (attCount > 0) {
+            contentCol.addView(TextView(this).apply {
+                val lbl = if (attCount > 1) "\uD83D\uDCCE $attCount Attachments: ${item.attachmentName}" else "\uD83D\uDCCE ${item.attachmentName}"
+                text = lbl + (if (item.stagedMediaId.isNotEmpty()) " (48h Cloud Staged)" else "")
+                setTextColor(Color.parseColor("#FBBF24"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, 0, 0, dp(3))
+            })
+        }
+
+        contentCol.addView(TextView(this).apply {
+            text = RavenDispatchUiUtils.formatRavenMarkdown(item.body)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setLineSpacing(dp(1).toFloat(), 1.06f)
+            maxLines = 4
+            ellipsize = TextUtils.TruncateAt.END
+        })
+
+        if (item.body.length > 150 || item.body.count { it == '\n' } >= 3) {
+            contentCol.addView(TextView(this).apply {
+                text = "Tap to read full dispatch \u203A"
+                setTextColor(Color.parseColor("#38BDF8"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 typeface = Typeface.DEFAULT_BOLD
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setPadding(0, dp(4), 0, 0)
             })
-            metaRow.addView(TextView(this@RavenCenterActivity).apply {
-                text = item.timestampEt.ifBlank { formatEtNow(item.timestampMs) }
-                setTextColor(Color.parseColor("#94A3B8"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            })
-            addView(metaRow)
+        }
 
-            addView(TextView(this@RavenCenterActivity).apply {
-                text = item.title
-                setTextColor(Color.parseColor("#F8FAFC"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-                typeface = Typeface.DEFAULT_BOLD
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, dp(3), 0, dp(3))
-            })
+        val pillsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        val pillsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        populateTacticalActionPills(pillsRow, item, includeReplyPill = true)
+        pillsScroll.addView(pillsRow)
+        contentCol.addView(pillsScroll)
 
-            if (item.attachmentName.isNotEmpty()) {
-                addView(TextView(this@RavenCenterActivity).apply {
-                    text = "📎 ${item.attachmentName}" + (if (item.stagedMediaId.isNotEmpty()) " (48h Cloud Staged)" else "")
-                    setTextColor(Color.parseColor("#FBBF24"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    setPadding(0, 0, 0, dp(3))
-                })
+        outer.addView(contentCol)
+        return outer
+    }
+
+    private fun shareDispatchExternally(item: RavenMessageEntity) {
+        try {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, item.title)
+                putExtra(Intent.EXTRA_TEXT, "${item.title}\n\n${item.body}")
             }
-
-            addView(TextView(this@RavenCenterActivity).apply {
-                text = item.body
-                setTextColor(Color.parseColor("#CBD5E1"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setLineSpacing(dp(1).toFloat(), 1.06f)
-                maxLines = 4
-                ellipsize = TextUtils.TruncateAt.END
-            })
-
-            if (item.body.length > 150 || item.body.count { it == '\n' } >= 3) {
-                addView(TextView(this@RavenCenterActivity).apply {
-                    text = "Tap to read full message ›"
-                    setTextColor(Color.parseColor("#38BDF8"))
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                    typeface = Typeface.DEFAULT_BOLD
-                    setPadding(0, dp(4), 0, 0)
-                })
-            }
-
-            val pillsScroll = HorizontalScrollView(this@RavenCenterActivity).apply {
-                isHorizontalScrollBarEnabled = false
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(8) }
-            }
-            val pillsRow = LinearLayout(this@RavenCenterActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            populateTacticalActionPills(pillsRow, item)
-            pillsScroll.addView(pillsRow)
-            addView(pillsScroll)
-
-            setOnClickListener { openMessageDetailModal(item) }
+            startActivity(Intent.createChooser(sendIntent, "Share Raven Dispatch"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Share error: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun populateTacticalActionPills(row: LinearLayout, item: RavenMessageEntity) {
+    private fun togglePinItem(item: RavenMessageEntity, onDone: (() -> Unit)? = null) {
+        val nextPin = !item.isPinned
+        bgIo.execute {
+            ThorDatabase.getDatabase(applicationContext).ravenMessageDao().setPinned(item.msgId, nextPin)
+            runOnUiThread {
+                refreshLocalFolderView()
+                Toast.makeText(this, if (nextPin) "\u2605 Pinned to Keepers" else "Unpinned", Toast.LENGTH_SHORT).show()
+                onDone?.invoke()
+            }
+        }
+    }
+
+    private fun showFullScreenImageDialog(uriStr: String, name: String) {
+        val uri = try { Uri.parse(uriStr) } catch (_: Exception) { return }
+        val bmp = decodeSmallThumbnail(uri, 1200)
+        if (bmp == null) {
+            Toast.makeText(this, "Preview unavailable for $name (permission expired or moved).", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillBg("#040812", "#F5B942", 2, 16)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        box.addView(TextView(this).apply {
+            text = name
+            setTextColor(Color.parseColor("#FDE047"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(4), 0, dp(4), dp(8))
+        })
+        box.addView(ImageView(this).apply {
+            setImageBitmap(bmp)
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(440))
+        })
+        AlertDialog.Builder(this)
+            .setView(box)
+            .setPositiveButton("Close", null)
+            .show()
+    }
+
+    private fun populateTacticalActionPills(row: LinearLayout, item: RavenMessageEntity, includeReplyPill: Boolean = true) {
         val seenUrls = mutableSetOf<String>()
         try {
             val arr = JSONArray(item.linksJson)
@@ -1278,7 +1616,7 @@ class RavenCenterActivity : AppCompatActivity() {
                 val lbl = o?.optString("label", "")?.trim() ?: ""
                 if (u.startsWith("http", true) && seenUrls.add(u)) {
                     val host = Uri.parse(u).host?.removePrefix("www.") ?: "Link"
-                    row.addView(makeActionPill(if (lbl.isNotEmpty()) "🔗 ${lbl.take(22)}" else "🔗 $host", "#0F233D", "#F5B942") {
+                    row.addView(makeActionPill(if (lbl.isNotEmpty()) "\uD83D\uDD17 ${lbl.take(22)}" else "\uD83D\uDD17 $host", "#0F233D", "#F5B942") {
                         launchExternalUrl(u)
                     })
                 }
@@ -1288,25 +1626,25 @@ class RavenCenterActivity : AppCompatActivity() {
             val u = m.value.trim('.', ',', ';', ':', ')')
             if (u.isNotEmpty() && seenUrls.add(u)) {
                 val host = try { Uri.parse(u).host?.removePrefix("www.") ?: "Link" } catch (_: Exception) { "Link" }
-                row.addView(makeActionPill("🔗 $host", "#0F233D", "#F5B942") { launchExternalUrl(u) })
+                row.addView(makeActionPill("\uD83D\uDD17 $host", "#0F233D", "#F5B942") { launchExternalUrl(u) })
             }
         }
 
         val phoneMatch = Regex("(?:\\+?1[-.\\s]?)?\\(?\\d{3}\\)?[-.\\s]\\d{3}[-.\\s]\\d{4}").find(item.body)
         if (phoneMatch != null) {
             val dialDigits = phoneMatch.value.filter { it.isDigit() || it == '+' }
-            row.addView(makeActionPill("📞 Call $dialDigits", "#082E1A", "#4ADE80") {
+            row.addView(makeActionPill("\uD83D\uDCDE Call $dialDigits", "#082E1A", "#4ADE80") {
                 startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$dialDigits")))
             })
         }
 
         val addrMatch = Regex(
-            "\\b\\d{1,6}\\s+[A-Za-z0-9.'\\-\\s]{2,38}\\b(?:Road|Rd|Street|St|Avenue|Ave|Boulevard|Blvd|Pike|Highway|Hwy|Drive|Dr|Lane|Ln|Way|Parkway|Pkwy)\\b(?:[,\\s]+[A-Za-z\\s]{2,22})?",
+            "\\b\\d{1,6}\\s+[A-Za-z0-9.'\\-\\s]{2,38}\\b(?:Road|Rd|Street|St|Avenue|Ave|Boulevard|Blvd|Pike|Highway|Hwy|Drive|Dr|Lane|Ln|Way|Parkway|Pkwy)\\b(?:[,\\s]+[A-Za-z\\s]{2,24})?",
             RegexOption.IGNORE_CASE
         ).find(item.body)
         if (addrMatch != null) {
             val navTarget = addrMatch.value.trim()
-            row.addView(makeActionPill("🧭 Navigate", "#0B2545", "#38BDF8") {
+            row.addView(makeActionPill("\uD83E\uDDED Navigate", "#0B2545", "#38BDF8") {
                 val gmm = Uri.parse("google.navigation:q=${Uri.encode(navTarget)}")
                 val mapIntent = Intent(Intent.ACTION_VIEW, gmm).apply { setPackage("com.google.android.apps.maps") }
                 try {
@@ -1317,15 +1655,24 @@ class RavenCenterActivity : AppCompatActivity() {
             })
         }
 
+        row.addView(makeActionPill(if (item.isPinned) "\u2605 Pinned" else "\u2606 Pin", if (item.isPinned) "#451A03" else "#1E293B", "#F59E0B") {
+            togglePinItem(item)
+        })
+
         if (item.body.isNotBlank()) {
-            row.addView(makeActionPill("🔊 Replay", "#1E1B4B", "#A78BFA") {
+            row.addView(makeActionPill("\uD83D\uDD0A Replay", "#1E1B4B", "#A78BFA") {
                 requestCloudVoiceReplay(this, item.body, localTts)
             })
-            row.addView(makeActionPill("↩ Reply", "#082E1A", "#4ADE80") {
-                toggleComposeDrawer(forceOpen = true)
-                composeSubjectInput.setText(formatReplySubject(item.title))
-                composeBodyInput.requestFocus()
+            row.addView(makeActionPill("\uD83D\uDCE4 Share", "#0B2545", "#38BDF8") {
+                shareDispatchExternally(item)
             })
+            if (includeReplyPill) {
+                row.addView(makeActionPill("\u21A9 Reply", "#082E1A", "#4ADE80") {
+                    toggleComposeDrawer(forceOpen = true)
+                    composeSubjectInput.setText(formatReplySubject(item.title))
+                    composeBodyInput.requestFocus()
+                })
+            }
         }
     }
 
@@ -1344,9 +1691,9 @@ class RavenCenterActivity : AppCompatActivity() {
             setPadding(dp(16), dp(16), dp(16), dp(14))
         }
 
-        // Pinned Header
         outerSheet.addView(TextView(this).apply {
-            text = "${if (item.folder == "SENT") "SENT TO THOR" else "RECEIVED FROM THOR"} • ${item.timestampEt.ifBlank { formatEtNow(item.timestampMs) }}"
+            val pinLbl = if (item.isPinned) "\u2605 PINNED \u2022 " else ""
+            text = "$pinLbl${if (item.folder == "SENT") "SENT TO THOR" else "RECEIVED FROM THOR"} \u2022 ${item.timestampEt.ifBlank { formatEtNow(item.timestampMs) }}"
             setTextColor(Color.parseColor("#F5B942"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -1358,16 +1705,54 @@ class RavenCenterActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
             setPadding(0, dp(4), 0, dp(8))
         })
-        if (item.attachmentName.isNotEmpty()) {
-            outerSheet.addView(TextView(this).apply {
-                text = "📎 Attachment: ${item.attachmentName} (${item.attachmentMime})"
-                setTextColor(Color.parseColor("#FDE047"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setPadding(0, 0, 0, dp(8))
-            })
+
+        val attMetaList = mutableListOf<Triple<String, String, String>>()
+        try {
+            val arr = JSONArray(item.attachmentsJson)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                attMetaList.add(Triple(o.optString("uri", ""), o.optString("name", "Attachment ${i + 1}"), o.optString("mime_type", "")))
+            }
+        } catch (_: Exception) {}
+        if (attMetaList.isEmpty() && item.attachmentName.isNotEmpty()) {
+            attMetaList.add(Triple(item.attachmentUri, item.attachmentName, item.attachmentMime))
+        }
+        if (attMetaList.isNotEmpty()) {
+            val attScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+            }
+            val attRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for ((uStr, aName, aMime) in attMetaList) {
+                val chip = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = pillBg("#111C33", "#F5B942", 1, 12)
+                    setPadding(dp(8), dp(6), dp(10), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) }
+                }
+                if (uStr.isNotEmpty() && aMime.startsWith("image/")) {
+                    val bmp = decodeSmallThumbnail(Uri.parse(uStr), dp(42))
+                    if (bmp != null) {
+                        chip.addView(ImageView(this).apply {
+                            setImageBitmap(bmp)
+                            scaleType = ImageView.ScaleType.CENTER_CROP
+                            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(6) }
+                        })
+                    }
+                    chip.setOnClickListener { showFullScreenImageDialog(uStr, aName) }
+                }
+                chip.addView(TextView(this).apply {
+                    text = "\uD83D\uDCCE ${aName.take(24)}"
+                    setTextColor(Color.parseColor("#FDE047"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                })
+                attRow.addView(chip)
+            }
+            attScroll.addView(attRow)
+            outerSheet.addView(attScroll)
         }
 
-        // Smooth Full-Length Scrollable Body (Zero Cutoff)
         val detailWrap = object : ScrollView(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val capped = View.MeasureSpec.makeMeasureSpec(maxReaderScrollPx, View.MeasureSpec.AT_MOST)
@@ -1384,7 +1769,7 @@ class RavenCenterActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(10) }
         }
         detailWrap.addView(TextView(this).apply {
-            text = item.body
+            text = RavenDispatchUiUtils.formatRavenMarkdown(item.body)
             setTextColor(Color.parseColor("#F1F5F9"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             setLineSpacing(dp(2).toFloat(), 1.12f)
@@ -1392,7 +1777,6 @@ class RavenCenterActivity : AppCompatActivity() {
         })
         outerSheet.addView(detailWrap)
 
-        // Tactical Action Pills (Links / Call / Navigate / Replay)
         val modalPillsScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
@@ -1401,11 +1785,10 @@ class RavenCenterActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(12) }
         }
         val modalPillsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        populateTacticalActionPills(modalPillsRow, item)
+        populateTacticalActionPills(modalPillsRow, item, includeReplyPill = false)
         modalPillsScroll.addView(modalPillsRow)
         outerSheet.addView(modalPillsScroll)
 
-        // Pinned Dark-Theme Bottom Action Bar (Copy / Reply / Delete / Close)
         val actionBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1415,27 +1798,29 @@ class RavenCenterActivity : AppCompatActivity() {
             )
         }
         actionBar.addView(Button(this).apply {
-            text = "📋 Copy"
+            text = "\uD83D\uDCCB Copy"
             isAllCaps = false
             setTextColor(Color.parseColor("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             background = pillBg("#1E293B", "#475569", 1, 14)
             layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(6) }
+            RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("Raven Message", item.body))
-                Toast.makeText(this@RavenCenterActivity, "Copied full message to clipboard.", Toast.LENGTH_SHORT).show()
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Raven Dispatch", item.body))
+                Toast.makeText(this@RavenCenterActivity, "Copied full dispatch to clipboard.", Toast.LENGTH_SHORT).show()
             }
         })
         actionBar.addView(Button(this).apply {
-            text = "↩ Reply"
+            text = "\u21A9 Reply"
             isAllCaps = false
             setTextColor(Color.parseColor("#04120A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             background = pillBg("#4ADE80", "#FDE047", 1, 14)
             layoutParams = LinearLayout.LayoutParams(0, dp(40), 1.1f).apply { marginEnd = dp(6) }
+            RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener {
                 dialogRef?.dismiss()
                 toggleComposeDrawer(forceOpen = true)
@@ -1444,32 +1829,41 @@ class RavenCenterActivity : AppCompatActivity() {
             }
         })
         actionBar.addView(Button(this).apply {
-            text = "🗑"
+            text = "\uD83D\uDDD1"
             isAllCaps = false
             setTextColor(Color.parseColor("#FECDD3"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             background = pillBg("#4C1D24", "#FB7185", 1, 14)
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(40)).apply { marginEnd = dp(6) }
+            RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener {
-                dialogRef?.dismiss()
-                bgIo.execute {
-                    ThorDatabase.getDatabase(applicationContext).ravenMessageDao().deleteById(item.msgId)
-                    sendLedgerWsRpcSync(
-                        JSONObject().put("action", "raven_center").put("sub_action", "delete").put("msg_id", item.msgId),
-                        10L
-                    )
-                    runOnUiThread { refreshLocalFolderView() }
-                }
+                AlertDialog.Builder(this@RavenCenterActivity)
+                    .setTitle("Delete Raven Dispatch?")
+                    .setMessage("Remove \"${item.title.take(60)}\" from your phone and Sovereign Vault?")
+                    .setPositiveButton("Delete") { _, _ ->
+                        dialogRef?.dismiss()
+                        bgIo.execute {
+                            ThorDatabase.getDatabase(applicationContext).ravenMessageDao().deleteById(item.msgId)
+                            sendLedgerWsRpcSync(
+                                JSONObject().put("action", "raven_center").put("sub_action", "delete").put("msg_id", item.msgId),
+                                10L
+                            )
+                            runOnUiThread { refreshLocalFolderView() }
+                        }
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
             }
         })
         actionBar.addView(Button(this).apply {
-            text = "✕"
+            text = "\u2715"
             isAllCaps = false
             setTextColor(Color.parseColor("#CBD5E1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
             background = pillBg("#0F172A", "#64748B", 1, 14)
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(40))
+            RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener { dialogRef?.dismiss() }
         })
         outerSheet.addView(actionBar)
@@ -1496,6 +1890,7 @@ class RavenCenterActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(34)
             ).apply { marginEnd = dp(6) }
+            RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener { onClick() }
         }
     }
