@@ -878,6 +878,145 @@ class FloatingThorService : Service() {
         return bestNumber
     }
 
+    // WO-282: Single-pass Android ContactsContract reader (phones, emails, addresses, org, notes, starred)
+    private fun readAndroidContactsJson(queryFilter: String = "", starredOnly: Boolean = false, maxResults: Int = 350): org.json.JSONArray {
+        val out = org.json.JSONArray()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+            return out
+        }
+        val qClean = queryFilter.trim().lowercase()
+        val qDigits = qClean.filter { it.isDigit() }
+        val qTokens = qClean.split(Regex("\\s+")).filter { it.length >= 2 }
+
+        class ContactAcc(val id: Long, var name: String, var starred: Boolean) {
+            val phones = LinkedHashSet<String>()
+            val phoneObjs = mutableListOf<Pair<String, String>>()
+            val emails = LinkedHashSet<String>()
+            val addresses = LinkedHashSet<String>()
+            var company: String = ""
+            var title: String = ""
+            var note: String = ""
+        }
+
+        val byId = LinkedHashMap<Long, ContactAcc>()
+        try {
+            val proj = arrayOf(
+                android.provider.ContactsContract.Data.CONTACT_ID,
+                android.provider.ContactsContract.Data.DISPLAY_NAME_PRIMARY,
+                android.provider.ContactsContract.Data.STARRED,
+                android.provider.ContactsContract.Data.MIMETYPE,
+                android.provider.ContactsContract.Data.DATA1,
+                android.provider.ContactsContract.Data.DATA2,
+                android.provider.ContactsContract.Data.DATA3,
+                android.provider.ContactsContract.Data.DATA4
+            )
+            val sel = "${android.provider.ContactsContract.Data.MIMETYPE} IN (?,?,?,?,?)"
+            val selArgs = arrayOf(
+                android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE,
+                android.provider.ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE,
+                android.provider.ContactsContract.CommonDataKinds.StructuredPostal.CONTENT_ITEM_TYPE,
+                android.provider.ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE,
+                android.provider.ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE
+            )
+            contentResolver.query(
+                android.provider.ContactsContract.Data.CONTENT_URI,
+                proj,
+                sel,
+                selArgs,
+                "${android.provider.ContactsContract.Data.STARRED} DESC, ${android.provider.ContactsContract.Data.DISPLAY_NAME_PRIMARY} ASC"
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val cid = c.getLong(0)
+                    val disp = (c.getString(1) ?: "").trim()
+                    val isStar = c.getInt(2) == 1
+                    val mime = c.getString(3) ?: ""
+                    val d1 = (c.getString(4) ?: "").trim()
+                    val d2 = c.getInt(5)
+                    val d3 = (c.getString(6) ?: "").trim()
+                    val d4 = (c.getString(7) ?: "").trim()
+                    if (starredOnly && !isStar) continue
+
+                    val acc = byId.getOrPut(cid) { ContactAcc(cid, disp, isStar) }
+                    if (acc.name.isEmpty() && disp.isNotEmpty()) acc.name = disp
+                    if (isStar) acc.starred = true
+
+                    when (mime) {
+                        android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE -> {
+                            val norm = normalizeDialableSmsNumber(d1)
+                            if (norm.count { it.isDigit() } >= 3 && acc.phones.add(norm)) {
+                                val lbl = when (d2) {
+                                    android.provider.ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE -> "mobile"
+                                    android.provider.ContactsContract.CommonDataKinds.Phone.TYPE_HOME -> "home"
+                                    android.provider.ContactsContract.CommonDataKinds.Phone.TYPE_WORK -> "work"
+                                    android.provider.ContactsContract.CommonDataKinds.Phone.TYPE_MAIN -> "main"
+                                    else -> d3.ifBlank { "other" }
+                                }
+                                acc.phoneObjs.add(Pair(d1, lbl))
+                            }
+                        }
+                        android.provider.ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE -> {
+                            if (d1.contains("@")) acc.emails.add(d1)
+                        }
+                        android.provider.ContactsContract.CommonDataKinds.StructuredPostal.CONTENT_ITEM_TYPE -> {
+                            if (d1.isNotEmpty()) acc.addresses.add(d1.replace("\n", ", "))
+                        }
+                        android.provider.ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE -> {
+                            if (d1.isNotEmpty() && acc.company.isEmpty()) acc.company = d1
+                            if (d4.isNotEmpty() && acc.title.isEmpty()) acc.title = d4
+                        }
+                        android.provider.ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE -> {
+                            if (d1.isNotEmpty() && acc.note.isEmpty()) acc.note = d1.take(240)
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("ThorContacts", "WO-282 ContactsContract read note: ${e.message}")
+        }
+
+        for (acc in byId.values) {
+            if (acc.name.isEmpty() && acc.phoneObjs.isEmpty() && acc.emails.isEmpty()) continue
+            if (qClean.isNotEmpty()) {
+                val hay = buildString {
+                    append(acc.name.lowercase()).append(' ')
+                    append(acc.company.lowercase()).append(' ')
+                    append(acc.title.lowercase()).append(' ')
+                    append(acc.note.lowercase()).append(' ')
+                    acc.emails.forEach { append(it.lowercase()).append(' ') }
+                    acc.addresses.forEach { append(it.lowercase()).append(' ') }
+                    acc.phoneObjs.forEach { append(it.first.lowercase()).append(' ') }
+                }
+                val digitHit = qDigits.length >= 4 && acc.phones.any { p ->
+                    val pd = p.filter { it.isDigit() }
+                    pd.contains(qDigits) || (qDigits.length >= 7 && pd.endsWith(qDigits.takeLast(7)))
+                }
+                val textHit = hay.contains(qClean) || (qTokens.isNotEmpty() && qTokens.all { hay.contains(it) })
+                if (!textHit && !digitHit) continue
+            }
+            val phonesArr = org.json.JSONArray()
+            for ((num, lbl) in acc.phoneObjs.take(5)) {
+                phonesArr.put(org.json.JSONObject().put("number", num).put("label", lbl))
+            }
+            val emailsArr = org.json.JSONArray()
+            acc.emails.take(4).forEach { emailsArr.put(it) }
+            val addrArr = org.json.JSONArray()
+            acc.addresses.take(3).forEach { addrArr.put(it) }
+
+            val obj = org.json.JSONObject()
+                .put("name", acc.name.ifBlank { acc.phoneObjs.firstOrNull()?.first ?: "Unnamed" })
+                .put("starred", acc.starred)
+                .put("phones", phonesArr)
+            if (emailsArr.length() > 0) obj.put("emails", emailsArr)
+            if (addrArr.length() > 0) obj.put("addresses", addrArr)
+            if (acc.company.isNotEmpty()) obj.put("company", acc.company)
+            if (acc.title.isNotEmpty()) obj.put("title", acc.title)
+            if (acc.note.isNotEmpty()) obj.put("note", acc.note)
+            out.put(obj)
+            if (out.length() >= maxResults) break
+        }
+        return out
+    }
+
     private fun readRecentGoogleMessagesJson(): org.json.JSONArray {
         val arr = org.json.JSONArray()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
@@ -1414,6 +1553,20 @@ class FloatingThorService : Service() {
                     ThorDisplayShareService.sendImmediateNativeFrame()
                 }
             }
+            Thread {
+                try {
+                    val cArr = readAndroidContactsJson(maxResults = 400)
+                    if (cArr.length() > 0 && socketReady) {
+                        ws.send(
+                            org.json.JSONObject()
+                                .put("type", "contacts_sync")
+                                .put("count", cArr.length())
+                                .put("contacts", cArr)
+                                .toString()
+                        )
+                    }
+                } catch (_: Exception) {}
+            }.start()
             flushOutbox()
         }
 
@@ -1456,6 +1609,32 @@ class FloatingThorService : Service() {
                             ws.send(org.json.JSONObject().put("type", "sms_sync").put("messages", readRecentGoogleMessagesJson()).toString())
                         } catch (_: Exception) {}
                     }
+                if (json.optString("action") == "contacts_query") {
+                    val cReqId = json.optString("req_id", "latest")
+                    val cQuery = json.optString("query", "")
+                    val cAct = json.optString("action_type", "search").lowercase()
+                    val cStarOnly = (cAct == "list_starred")
+                    val cLimit = if (cAct == "count") 400 else 25
+                    Thread {
+                        try {
+                            val hasPerm = ContextCompat.checkSelfPermission(this@FloatingThorService, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+                            val matches = if (hasPerm) readAndroidContactsJson(cQuery, starredOnly = cStarOnly, maxResults = cLimit) else org.json.JSONArray()
+                            ws.send(
+                                org.json.JSONObject()
+                                    .put("type", "contacts_result")
+                                    .put("req_id", cReqId)
+                                    .put("permission_granted", hasPerm)
+                                    .put("query", cQuery)
+                                    .put("count", matches.length())
+                                    .put("contacts", matches)
+                                    .toString()
+                            )
+                        } catch (ce: Exception) {
+                            Log.w("ThorContacts", "WO-282 contacts_query reply note: ${ce.message}")
+                        }
+                    }.start()
+                    return
+                }
                 if (json.optString("action") == "thinking_complete") {
                     lastPlaybackTime = SystemClock.elapsedRealtime()
                     return
