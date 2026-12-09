@@ -45,7 +45,11 @@ object ObdLinkAutoWatchdog {
                 cloudWatchdogMode = m
             }
             val pCmd = liveObj.optString("pending_cmd", "").uppercase().trim()
-            if (pCmd == "CLEAR_DTCS" || pCmd == "FULL_SCAN" || pCmd == "ROAD_TEST_30S") {
+            if (
+                pCmd == "CLEAR_DTCS" || pCmd == "FULL_SCAN" || pCmd == "ROAD_TEST_30S" ||
+                pCmd == "ALL_MODULES_SCAN" || pCmd == "HVAC_SWCAN_SCAN" || pCmd == "DISCOVER_DIDS" ||
+                pCmd == "CLEAR_ALL_MODULES" || pCmd.startsWith("ACTIVE_TEST:")
+            ) {
                 pendingServerCmd = pCmd
             }
         } catch (_: Exception) {}
@@ -522,6 +526,49 @@ object ObdLinkAutoWatchdog {
                                 execute30SecRoadTestFlightRecorder(
                                     serverBaseUrl, outs, ins, detectedVin, isHemiV8, unsupportedMode22
                                 )
+                            } else if (pendingServerCmd == "ALL_MODULES_SCAN" || pendingServerCmd == "HVAC_SWCAN_SCAN") {
+                                val isHvacOnly = (pendingServerCmd == "HVAC_SWCAN_SCAN")
+                                pendingServerCmd = ""
+                                Log.i(TAG, "WO-283: Executing ${if (isHvacOnly) "GM SW-CAN HVAC Deep Scan" else "All-Module Multi-Bus AutoScan"}...")
+                                val scanOut = ObdGmEnhancedScanner.executeMultiBusScan(
+                                    outs, ins, isHemiV8, hvacOnly = isHvacOnly,
+                                    sendAt = { o, i, c, t -> sendAtCommand(o, i, c, t) }
+                                )
+                                reportToThor(
+                                    serverBaseUrl, detectedVin, scanOut.summaryLine,
+                                    frame + scanOut.freezeAugment, saveToDb = true,
+                                    moduleReportJson = scanOut.reportJson.toString()
+                                )
+                                ackServerCmd(serverBaseUrl, scanOut.summaryLine)
+                            } else if (pendingServerCmd == "DISCOVER_DIDS") {
+                                pendingServerCmd = ""
+                                Log.i(TAG, "WO-283: Executing Read-Only VIN Mode $22 DID Discovery...")
+                                val didOut = ObdGmEnhancedScanner.executeReadOnlyDidDiscovery(
+                                    outs, ins, isHemiV8,
+                                    sendAt = { o, i, c, t -> sendAtCommand(o, i, c, t) }
+                                )
+                                reportToThor(
+                                    serverBaseUrl, detectedVin, didOut.summaryLine,
+                                    frame, saveToDb = true,
+                                    moduleReportJson = didOut.reportJson.toString()
+                                )
+                                ackServerCmd(serverBaseUrl, didOut.summaryLine)
+                            } else if (pendingServerCmd == "CLEAR_ALL_MODULES" || pendingServerCmd.startsWith("ACTIVE_TEST:")) {
+                                val tName = if (pendingServerCmd == "CLEAR_ALL_MODULES") "CLEAR_ALL_MODULES" else pendingServerCmd.removePrefix("ACTIVE_TEST:")
+                                pendingServerCmd = ""
+                                Log.i(TAG, "WO-283: Executing Guarded Bi-Directional Active Test: $tName")
+                                val actOut = ObdGmEnhancedScanner.executeGuardedActiveTest(
+                                    outs, ins, isHemiV8, tName,
+                                    sendAt = { o, i, c, t -> sendAtCommand(o, i, c, t) },
+                                    readLiveRpm = { decodeRpmOrNull(sendAtCommand(outs, ins, "010C", 700L)) ?: 0.0 },
+                                    readLiveMph = { ((decodeSingleByteOrNull(sendAtCommand(outs, ins, "010D", 600L), "410D") ?: 0) * 0.621371).toInt() }
+                                )
+                                reportToThor(
+                                    serverBaseUrl, detectedVin, actOut.summaryLine,
+                                    frame, saveToDb = true,
+                                    moduleReportJson = actOut.reportJson.toString()
+                                )
+                                ackServerCmd(serverBaseUrl, actOut.summaryLine)
                             }
 
                             if (!startupSnapshotSent) {
@@ -916,7 +963,8 @@ object ObdLinkAutoWatchdog {
         vinId: String,
         faultTrigger: String,
         freezeFrame: String,
-        saveToDb: Boolean = true
+        saveToDb: Boolean = true,
+        moduleReportJson: String = ""
     ) {
         try {
             val cleanBase = serverBaseUrl.trimEnd('/')
@@ -924,8 +972,11 @@ object ObdLinkAutoWatchdog {
             val qTrig = URLEncoder.encode(faultTrigger, "UTF-8")
             val qFrame = URLEncoder.encode(freezeFrame, "UTF-8")
             val saveFlag = if (saveToDb) "1" else "0"
+            val modParam = if (moduleReportJson.isNotBlank()) {
+                "&module_report=" + URLEncoder.encode(moduleReportJson.take(3600), "UTF-8")
+            } else ""
             val req = Request.Builder()
-                .url("$cleanBase/api/obd-telemetry?vin=$qVin&fault_trigger=$qTrig&live_freeze_frame=$qFrame&save=$saveFlag")
+                .url("$cleanBase/api/obd-telemetry?vin=$qVin&fault_trigger=$qTrig&live_freeze_frame=$qFrame&save=$saveFlag$modParam")
                 .header("User-Agent", "ThorObdWatchdog/18.3 (Samsung-Note20Ultra)")
                 .get()
                 .build()
