@@ -1,19 +1,24 @@
 package com.example.thormobile
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.Shader
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Handler
+import android.os.Looper
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.text.style.StyleSpan
+import android.util.TypedValue
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -22,9 +27,34 @@ import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.pow
 import kotlin.math.sin
 
 object RavenDispatchUiUtils {
+
+    private var cachedFlyFrames: Array<Bitmap?>? = null
+
+    @Synchronized
+    private fun getFlyFrames(ctx: Context): Array<Bitmap?> {
+        cachedFlyFrames?.let { if (it[0] != null || it[1] != null) return it }
+        val app = ctx.applicationContext
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = 2 // 896x896 -> razor-sharp 448x448 mipmapped sprite for QHD+ displays
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        fun decode(resId: Int): Bitmap? = try {
+            BitmapFactory.decodeResource(app.resources, resId, opts)?.apply { setHasMipMap(true) }
+        } catch (_: Exception) {
+            null
+        }
+        val arr = arrayOf(
+            decode(R.drawable.raven_fly_up),
+            decode(R.drawable.raven_fly_glide),
+            decode(R.drawable.raven_fly_down),
+        )
+        cachedFlyFrames = arr
+        return arr
+    }
 
     /**
      * Spring-loaded mechanical press feel for buttons, tabs, and pills.
@@ -70,7 +100,7 @@ object RavenDispatchUiUtils {
 
             if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
                 val start = out.length
-                out.append("────────────────────────")
+                out.append("\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
                 out.setSpan(ForegroundColorSpan(Color.parseColor("#334155")), start, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 continue
             }
@@ -90,7 +120,7 @@ object RavenDispatchUiUtils {
             val bulletMatch = Regex("^(\\s*)[*\\-]\\s+(.+)$").find(line)
             if (bulletMatch != null) {
                 val indent = if (bulletMatch.groupValues[1].length >= 2) "  " else ""
-                workLine = "$indent• ${bulletMatch.groupValues[2]}"
+                workLine = "$indent\u2022 ${bulletMatch.groupValues[2]}"
             }
 
             appendInlineBoldSpans(out, workLine)
@@ -117,147 +147,195 @@ object RavenDispatchUiUtils {
     }
 
     /**
-     * Animated Norse Flying Raven Header Accent.
-     * Glides smoothly behind the top bar with subtle golden/cyan wind trail;
-     * call triggerSwoop() on dispatch/reply for a dramatic fast wing-pass.
+     * WO-289: Clean Single-Raven Pedestal Takeoff & Return Flight Stage (Zero Artificial Tail/Trail).
+     * Strictly ONE Raven exists at all times:
+     *   - Perched: portrait shows `raven_storm_base_hd`, banner sky is calm.
+     *   - Liftoff: `onPerchedChanged(false)` swaps portrait to `empty_pedestal_base_hd` while the real HD
+     *     Nordic Raven lifts directly off the stone perch, sweeps across the crest, loops back in from
+     *     the right (mirrored), flares its wings, and lands cleanly back on the pedestal.
      */
     class FlyingRavenBannerView(ctx: Context) : View(ctx) {
-        private var phase: Float = 0f
-        private var swoopProgress: Float = -1f
-        private var ambientAnim: ValueAnimator? = null
-        private var swoopAnim: ValueAnimator? = null
+        private val frames: Array<Bitmap?> = getFlyFrames(ctx)
+        private val uiHandler = Handler(Looper.getMainLooper())
+        private var flightAnim: ValueAnimator? = null
+        private var flightProgress: Float = -1f
+        private var isPerchedNow: Boolean = true
 
-        private val ravenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#FDE047")
-            style = Paint.Style.FILL
+        private var perchX: Float = -1f
+        private var perchY: Float = -1f
+
+        var onPerchedChanged: ((Boolean) -> Unit)? = null
+
+        private val spritePaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
+        private val dstRect = RectF()
+
+        private val patrolTicker = object : Runnable {
+            override fun run() {
+                if (!isAttachedToWindow) return
+                if (flightProgress < 0f) {
+                    triggerSwoop(durationMs = 4600L)
+                }
+                uiHandler.postDelayed(this, 22000L)
+            }
         }
-        private val wingGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#5538BDF8")
-            style = Paint.Style.STROKE
-            strokeWidth = 3.5f
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 2.4f
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#66FDE047")
-            style = Paint.Style.FILL
-        }
-        private val ravenPath = Path()
-        private val trailPath = Path()
+
+        private fun dp(v: Float): Float =
+            TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
 
         init {
             isClickable = false
             isFocusable = false
         }
 
+        fun setPerchOrigin(xPx: Float, yPx: Float) {
+            perchX = xPx
+            perchY = yPx
+        }
+
+        private fun setPerchedState(perched: Boolean) {
+            if (isPerchedNow == perched) return
+            isPerchedNow = perched
+            onPerchedChanged?.invoke(perched)
+        }
+
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
-            startAmbientFlight()
+            uiHandler.removeCallbacks(patrolTicker)
+            uiHandler.postDelayed(patrolTicker, 22000L)
         }
 
         override fun onDetachedFromWindow() {
-            ambientAnim?.cancel()
-            swoopAnim?.cancel()
+            uiHandler.removeCallbacks(patrolTicker)
+            flightAnim?.cancel()
+            flightAnim = null
+            flightProgress = -1f
+            setPerchedState(true)
             super.onDetachedFromWindow()
         }
 
-        private fun startAmbientFlight() {
-            ambientAnim?.cancel()
-            ambientAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 9500L
-                repeatCount = ValueAnimator.INFINITE
+        fun triggerSwoop(durationMs: Long = 4200L) {
+            flightAnim?.cancel()
+            uiHandler.removeCallbacks(patrolTicker)
+            flightProgress = 0f
+            setPerchedState(false)
+            flightAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = durationMs
                 interpolator = LinearInterpolator()
                 addUpdateListener {
-                    phase = it.animatedValue as Float
+                    flightProgress = it.animatedValue as Float
                     invalidate()
                 }
-                start()
-            }
-        }
-
-        fun triggerSwoop() {
-            post {
-                swoopAnim?.cancel()
-                swoopAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = 1250L
-                    interpolator = DecelerateInterpolator(1.3f)
-                    addUpdateListener {
-                        swoopProgress = it.animatedValue as Float
-                        invalidate()
+                addListener(object : AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
                     }
-                    addListener(object : android.animation.AnimatorListenerAdapter() {
-                        override fun onAnimationEnd(animation: android.animation.Animator) {
-                            swoopProgress = -1f
-                            invalidate()
+                    override fun onAnimationEnd(animation: Animator) {
+                        flightProgress = -1f
+                        setPerchedState(true)
+                        invalidate()
+                        if (!cancelled && isAttachedToWindow) {
+                            uiHandler.postDelayed(patrolTicker, 22000L)
                         }
-                    })
-                    start()
-                }
+                    }
+                })
+                start()
             }
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            val p = flightProgress
+            if (p < 0f || p > 1f) return
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
 
-            val isSwoop = swoopProgress >= 0f
-            val p = if (isSwoop) swoopProgress else phase
-            val x = -w * 0.08f + p * (w * 1.16f)
-            val baseY = h * (if (isSwoop) 0.38f else 0.28f)
-            val bobY = sin(p * PI * (if (isSwoop) 3.0 else 4.0)).toFloat() * (h * 0.10f)
-            val y = baseY + bobY
-            val flap = sin(p * PI * (if (isSwoop) 12.0 else 18.0)).toFloat()
-            val scale = (h * (if (isSwoop) 0.22f else 0.16f)).coerceIn(8f, 18f)
+            val originX = if (perchX > 0f) perchX else dp(41f)
+            val originY = if (perchY > 0f) perchY else (h * 0.42f)
 
-            // Subtle drifting trail behind the raven
-            val trailLen = if (isSwoop) w * 0.34f else w * 0.18f
-            trailPaint.shader = LinearGradient(
-                x - trailLen, y, x, y,
-                intArrayOf(Color.TRANSPARENT, Color.parseColor(if (isSwoop) "#8838BDF8" else "#3838BDF8"), Color.parseColor(if (isSwoop) "#CCFDE047" else "#66FDE047")),
-                floatArrayOf(0f, 0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            trailPath.reset()
-            trailPath.moveTo(x - trailLen, y + sin((p - 0.08f) * PI * 4.0).toFloat() * 4f)
-            trailPath.quadTo(x - trailLen * 0.45f, y - flap * 4f, x - scale * 0.7f, y)
-            canvas.drawPath(trailPath, trailPaint)
+            // Brief natural off-stage turnaround past right edge
+            if (p in 0.46f..0.54f) return
 
-            // 3 subtle stardust embers trailing the wingtips
-            for (k in 1..3) {
-                val sx = x - scale * (1.2f + k * 1.4f)
-                val sy = y + cos((p * 14f + k).toDouble()).toFloat() * 4f
-                starPaint.alpha = if (isSwoop) (190 - k * 40) else (95 - k * 20)
-                canvas.drawCircle(sx, sy, if (isSwoop) 2.4f else 1.7f, starPaint)
+            val outbound = p < 0.46f
+            val x: Float
+            val y: Float
+            val boxPx: Float
+            val pitchDeg: Float
+            val frameIdx: Int
+            val alphaMul: Float
+            val facingSign: Float
+
+            if (outbound) {
+                val u = (p / 0.46f).coerceIn(0f, 1f)
+                val easeX = 1f - (1f - u).pow(1.45f)
+                val endX = w + dp(56f)
+                x = originX + (endX - originX) * easeX
+                val climbArc = -sin(u * PI).toFloat() * (h * 0.20f)
+                val wingBob = sin(u * PI * 6.0).toFloat() * dp(2.0f)
+                y = originY + climbArc + wingBob
+                val spread = (u / 0.25f).coerceIn(0f, 1f)
+                boxPx = dp(44f + 22f * spread)
+                pitchDeg = ((-cos(u * PI).toFloat()) * 13f).coerceIn(-15f, 12f)
+                val beat = (u * 3.8f) % 1f
+                frameIdx = when {
+                    u < 0.14f -> 0
+                    u in 0.56f..0.74f -> 1
+                    beat < 0.30f -> 0
+                    beat < 0.55f -> 1
+                    beat < 0.82f -> 2
+                    else -> 1
+                }
+                alphaMul = when {
+                    u < 0.05f -> 0.72f + 0.28f * (u / 0.05f)
+                    u > 0.88f -> ((1f - u) / 0.12f).coerceIn(0f, 1f)
+                    else -> 1f
+                }
+                facingSign = 1f
+            } else {
+                val u = ((p - 0.54f) / 0.46f).coerceIn(0f, 1f)
+                val easeIn = 1f - (1f - u).pow(1.85f)
+                val startX = w + dp(52f)
+                x = startX + (originX - startX) * easeIn
+                val highEntryY = h * 0.28f
+                val approachArc = -sin(u * PI).toFloat() * (h * 0.10f)
+                val wingBob = (1f - u) * sin(u * PI * 5.0).toFloat() * dp(1.8f)
+                y = highEntryY + (originY - highEntryY) * easeIn + approachArc + wingBob
+                val tuck = ((u - 0.72f) / 0.28f).coerceIn(0f, 1f)
+                boxPx = dp(64f - 20f * tuck)
+                pitchDeg = if (u > 0.76f) {
+                    ((u - 0.76f) / 0.24f) * 16f
+                } else {
+                    (sin(u * PI).toFloat() * -6f)
+                }
+                val beat = (u * 3.4f) % 1f
+                frameIdx = when {
+                    u > 0.82f -> 0
+                    u in 0.22f..0.46f -> 1
+                    beat < 0.30f -> 0
+                    beat < 0.56f -> 1
+                    beat < 0.82f -> 2
+                    else -> 1
+                }
+                alphaMul = when {
+                    u < 0.10f -> (u / 0.10f).coerceIn(0f, 1f)
+                    u > 0.92f -> ((1f - u) / 0.08f).coerceIn(0f, 1f)
+                    else -> 1f
+                }
+                facingSign = -1f
             }
 
-            // Stylized Norse Raven silhouette (flying left -> right)
-            val wingLift = flap * scale * 0.85f
-            ravenPath.reset()
-            // Beak & head
-            ravenPath.moveTo(x + scale * 1.15f, y - scale * 0.05f)
-            ravenPath.lineTo(x + scale * 0.55f, y - scale * 0.28f)
-            // Leading upper wing
-            ravenPath.quadTo(x + scale * 0.05f, y - scale * 0.95f - wingLift, x - scale * 0.78f, y - scale * 0.72f - wingLift * 0.9f)
-            ravenPath.quadTo(x - scale * 0.28f, y - scale * 0.15f, x - scale * 0.55f, y + scale * 0.06f)
-            // Tail feathers
-            ravenPath.lineTo(x - scale * 1.18f, y + scale * 0.24f)
-            ravenPath.lineTo(x - scale * 0.85f, y + scale * 0.34f)
-            ravenPath.lineTo(x - scale * 0.32f, y + scale * 0.26f)
-            // Lower wing sweep
-            ravenPath.quadTo(x + scale * 0.05f, y + scale * 0.85f + wingLift * 0.75f, x - scale * 0.42f, y + scale * 0.92f + wingLift * 0.65f)
-            ravenPath.quadTo(x + scale * 0.22f, y + scale * 0.36f, x + scale * 0.62f, y + scale * 0.15f)
-            ravenPath.close()
+            val bmp = frames[frameIdx] ?: frames[1] ?: frames[0] ?: return
 
-            ravenPaint.alpha = if (isSwoop) 235 else 135
-            wingGlowPaint.alpha = if (isSwoop) 180 else 75
-            canvas.drawPath(ravenPath, wingGlowPaint)
-            canvas.drawPath(ravenPath, ravenPaint)
+            // Pure HD Nordic Raven sprite — zero glowing tail, dots, or halo blob
+            val half = boxPx * 0.5f
+            dstRect.set(x - half, y - half, x + half, y + half)
+            spritePaint.alpha = (252 * alphaMul).toInt().coerceIn(0, 255)
+            canvas.save()
+            canvas.scale(facingSign, 1f, x, y)
+            canvas.rotate(pitchDeg, x, y)
+            canvas.drawBitmap(bmp, null, dstRect, spritePaint)
+            canvas.restore()
         }
     }
 }

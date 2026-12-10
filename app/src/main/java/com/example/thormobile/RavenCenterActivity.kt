@@ -100,6 +100,100 @@ class RavenCenterActivity : AppCompatActivity() {
             return sdf.format(Date(ms))
         }
 
+        private fun normTitleForDedup(raw: String): String {
+            return raw.trim()
+                .removeSuffix("...")
+                .removeSuffix("\u2026")
+                .trim()
+                .lowercase()
+                .replace(Regex("\\s+"), " ")
+        }
+
+        private fun normBodyForDedup(raw: String): String {
+            return raw.trim().replace("\r\n", "\n")
+        }
+
+        private fun isPopupShadowId(id: String): Boolean {
+            return id.startsWith("REPLY-") && id.endsWith("_REPLY")
+        }
+
+        private fun areDuplicateMessages(a: RavenMessageEntity, b: RavenMessageEntity): Boolean {
+            if (a.folder != b.folder) return false
+            val ta = normTitleForDedup(a.title)
+            val tb = normTitleForDedup(b.title)
+            val titleMatch = ta == tb ||
+                (ta.length >= 16 && tb.startsWith(ta)) ||
+                (tb.length >= 16 && ta.startsWith(tb))
+            if (!titleMatch) return false
+
+            val ba = normBodyForDedup(a.body)
+            val bb = normBodyForDedup(b.body)
+            if (ba == bb) return true
+
+            val shorterRaw = if (ba.length <= bb.length) ba else bb
+            val longer = if (ba.length <= bb.length) bb else ba
+            val shorter = shorterRaw.removeSuffix("...").removeSuffix("\u2026").trimEnd()
+            if (shorter.length >= 60 && longer.startsWith(shorter)) return true
+
+            val closeInTime = kotlin.math.abs(a.timestampMs - b.timestampMs) <= 5L * 60L * 1000L
+            if (closeInTime && (isPopupShadowId(a.msgId) || isPopupShadowId(b.msgId)) &&
+                shorter.length >= 120 &&
+                longer.startsWith(shorter.take(120))
+            ) {
+                return true
+            }
+            return false
+        }
+
+        fun deduplicateLocalRavenVault(dao: RavenMessageDao): Int {
+            return try {
+                val all = dao.getAllMessages()
+                if (all.size < 2) return 0
+                val kept = mutableListOf<RavenMessageEntity>()
+                val toDelete = mutableListOf<String>()
+                var removed = 0
+
+                for (cand in all) {
+                    val matchIdx = kept.indexOfFirst { areDuplicateMessages(it, cand) }
+                    if (matchIdx < 0) {
+                        kept.add(cand)
+                    } else {
+                        val existing = kept[matchIdx]
+                        val candWins = when {
+                            cand.body.length != existing.body.length -> cand.body.length > existing.body.length
+                            isPopupShadowId(existing.msgId) != isPopupShadowId(cand.msgId) -> isPopupShadowId(existing.msgId)
+                            else -> cand.timestampMs < existing.timestampMs
+                        }
+                        val winnerBase = if (candWins) cand else existing
+                        val loser = if (candWins) existing else cand
+                        val merged = winnerBase.copy(
+                            isPinned = winnerBase.isPinned || loser.isPinned,
+                            isRead = winnerBase.isRead || loser.isRead,
+                            linksJson = if (winnerBase.linksJson.length > 4) winnerBase.linksJson else loser.linksJson,
+                            attachmentUri = winnerBase.attachmentUri.ifEmpty { loser.attachmentUri },
+                            attachmentName = winnerBase.attachmentName.ifEmpty { loser.attachmentName },
+                            attachmentMime = winnerBase.attachmentMime.ifEmpty { loser.attachmentMime },
+                            attachmentsJson = if (winnerBase.attachmentsJson.length > 4) winnerBase.attachmentsJson else loser.attachmentsJson,
+                        )
+                        kept[matchIdx] = merged
+                        dao.upsert(merged)
+                        toDelete.add(loser.msgId)
+                        removed++
+                    }
+                }
+                for (delId in toDelete) {
+                    try { dao.deleteById(delId) } catch (_: Exception) {}
+                }
+                if (removed > 0) {
+                    Log.i("RavenDedup", "WO-289: Automatically swept $removed duplicate/truncated Raven dispatch(es).")
+                }
+                removed
+            } catch (e: Exception) {
+                Log.w("RavenDedup", "Deduplication note: ${e.message}")
+                0
+            }
+        }
+
         fun recordIncomingRavenCardAsync(
             context: Context,
             msgId: String,
@@ -112,20 +206,38 @@ class RavenCenterActivity : AppCompatActivity() {
                 try {
                     val dao = ThorDatabase.getDatabase(app).ravenMessageDao()
                     val cleanId = msgId.ifBlank { "RAVEN_${System.currentTimeMillis()}" }
-                    dao.upsert(
-                        RavenMessageEntity(
-                            msgId = cleanId,
-                            folder = "RECEIVED",
-                            sender = "Thor",
-                            title = title.ifBlank { "Raven Dispatch" },
-                            body = body,
-                            linksJson = linksJson?.toString() ?: "[]",
-                            timestampMs = System.currentTimeMillis(),
-                            timestampEt = formatEtNow(),
-                            isRead = false,
-                            syncStatus = "SYNCED"
-                        )
+                    val incoming = RavenMessageEntity(
+                        msgId = cleanId,
+                        folder = "RECEIVED",
+                        sender = "Thor",
+                        title = title.ifBlank { "Raven Dispatch" },
+                        body = body,
+                        linksJson = linksJson?.toString() ?: "[]",
+                        timestampMs = System.currentTimeMillis(),
+                        timestampEt = formatEtNow(),
+                        isRead = false,
+                        syncStatus = "SYNCED"
                     )
+                    val existing = dao.getMessagesByFolder("RECEIVED").firstOrNull { areDuplicateMessages(it, incoming) }
+                    if (existing != null && existing.msgId != cleanId) {
+                        val incomingBetter = incoming.body.length > existing.body.length ||
+                            (isPopupShadowId(existing.msgId) && !isPopupShadowId(cleanId) && incoming.body.length >= existing.body.length)
+                        if (incomingBetter) {
+                            dao.upsert(
+                                incoming.copy(
+                                    isPinned = existing.isPinned,
+                                    isRead = existing.isRead,
+                                    linksJson = if (incoming.linksJson.length > 4) incoming.linksJson else existing.linksJson,
+                                    attachmentsJson = if (existing.attachmentsJson.length > 4) existing.attachmentsJson else incoming.attachmentsJson,
+                                )
+                            )
+                            dao.deleteById(existing.msgId)
+                        } else {
+                            return@execute
+                        }
+                    } else {
+                        dao.upsert(incoming)
+                    }
                 } catch (_: Exception) {}
             }
         }
@@ -472,6 +584,9 @@ class RavenCenterActivity : AppCompatActivity() {
     private lateinit var attachmentCountTv: TextView
     private lateinit var btnSendRaven: Button
     private var ravenFlightBanner: RavenDispatchUiUtils.FlyingRavenBannerView? = null
+    private var pedestalImgView: ImageView? = null
+    private var perchedBadgeBmp: android.graphics.Bitmap? = null
+    private var emptyBadgeBmp: android.graphics.Bitmap? = null
     private var localTts: TextToSpeech? = null
 
     private val pickAttachmentsLauncher = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
@@ -512,82 +627,47 @@ class RavenCenterActivity : AppCompatActivity() {
             setPadding(dp(12), dp(12), dp(12), dp(10))
         }
 
-        val topBannerFrame = FrameLayout(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#10203D"), Color.parseColor("#081020"))
-            ).apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(20).toFloat()
-                setStroke(dp(2), Color.parseColor("#F5B942"))
-            }
-            clipToOutline = true
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(20).toFloat())
-                }
-            }
+        val topNavRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
-        }
-
-        ravenFlightBanner = RavenDispatchUiUtils.FlyingRavenBannerView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                dp(78)
-            )
-        }
-        topBannerFrame.addView(ravenFlightBanner)
-
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            )
+            ).apply { bottomMargin = dp(8) }
         }
 
         val backBtn = Button(this).apply {
             text = "\u2190 Hub"
             isAllCaps = false
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.DEFAULT_BOLD
-            background = pillBg("#16233B", "#475569", 1, 14)
-            layoutParams = LinearLayout.LayoutParams(dp(62), dp(38)).apply { marginEnd = dp(8) }
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#E6131E34"), Color.parseColor("#E6090F1D"))
+            ).apply {
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#88CA8A04"))
+            }
+            setPadding(dp(10), 0, dp(10), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(74), dp(36))
             RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener { finish() }
         }
-        topBar.addView(backBtn)
+        topNavRow.addView(backBtn)
 
-        topBar.addView(buildRavenPedestalBadge().apply {
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(54)).apply { marginEnd = dp(10) }
-            RavenDispatchUiUtils.applySpringPress(this)
-            setOnClickListener { ravenFlightBanner?.triggerSwoop() }
-        })
-
-        val titleCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        titleCol.addView(TextView(this).apply {
-            text = "RAVEN DISPATCH"
-            setTextColor(Color.parseColor("#FDE047"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            letterSpacing = 0.05f
-        })
         statusSubTv = TextView(this).apply {
-            text = "\u16BA\u16B1 Sovereign Comms \u2022 Offline Ready"
+            text = "\u25CF Sovereign Vault \u2022 Ready"
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        titleCol.addView(statusSubTv)
-        topBar.addView(titleCol)
+        topNavRow.addView(statusSubTv)
 
         val newMsgBtn = Button(this).apply {
             text = "\u2709 New"
@@ -596,12 +676,110 @@ class RavenCenterActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
             background = pillBg("#4ADE80", "#FDE047", 2, 99)
-            layoutParams = LinearLayout.LayoutParams(dp(76), dp(38))
+            setPadding(dp(10), 0, dp(10), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(78), dp(36))
             RavenDispatchUiUtils.applySpringPress(this)
             setOnClickListener { toggleComposeDrawer(forceOpen = null) }
         }
-        topBar.addView(newMsgBtn)
+        topNavRow.addView(newMsgBtn)
+        root.addView(topNavRow)
+
+        val topBannerFrame = FrameLayout(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#E6101D36"), Color.parseColor("#F2070C18"))
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(1), Color.parseColor("#AAD4A234"))
+            }
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(18).toFloat())
+                }
+            }
+            elevation = dp(6).toFloat()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(88)
+            ).apply { bottomMargin = dp(10) }
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(14), dp(8))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val pedestalBadge = buildRavenPedestalBadge().apply {
+            layoutParams = LinearLayout.LayoutParams(dp(58), dp(72)).apply { marginEnd = dp(14) }
+            RavenDispatchUiUtils.applySpringPress(this, 0.95f)
+            setOnClickListener { ravenFlightBanner?.triggerSwoop() }
+        }
+        topBar.addView(pedestalBadge)
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "RAVEN DISPATCH"
+            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20.5f)
+            letterSpacing = 0.08f
+            setTextColor(Color.parseColor("#FDE68A"))
+            setShadowLayer(8f, 0f, 2f, Color.parseColor("#CC000000"))
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                val tv = v as TextView
+                if (tv.height > 0) {
+                    tv.paint.shader = android.graphics.LinearGradient(
+                        0f, 0f, 0f, tv.height.toFloat(),
+                        intArrayOf(
+                            Color.parseColor("#FFFBEB"),
+                            Color.parseColor("#FDE047"),
+                            Color.parseColor("#CA8A04"),
+                        ),
+                        floatArrayOf(0f, 0.52f, 1f),
+                        android.graphics.Shader.TileMode.CLAMP,
+                    )
+                    tv.invalidate()
+                }
+            }
+        })
+        topBar.addView(titleCol)
         topBannerFrame.addView(topBar)
+
+        // WO-289: Single-Raven Takeoff & Return synced 0ms-instantly to pre-decoded pedestal bitmaps
+        ravenFlightBanner = RavenDispatchUiUtils.FlyingRavenBannerView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            onPerchedChanged = { isPerched ->
+                val bmp = if (isPerched) perchedBadgeBmp else emptyBadgeBmp
+                if (bmp != null) {
+                    pedestalImgView?.setImageBitmap(bmp)
+                } else {
+                    pedestalImgView?.setImageResource(
+                        if (isPerched) R.drawable.raven_storm_base_hd else R.drawable.empty_pedestal_base_hd
+                    )
+                }
+            }
+        }
+        pedestalBadge.addOnLayoutChangeListener { b, _, _, _, _, _, _, _, _ ->
+            if (b.width > 0 && b.height > 0) {
+                val ox = topBar.left + b.left + b.width * 0.50f
+                val oy = topBar.top + b.top + b.height * 0.36f
+                ravenFlightBanner?.setPerchOrigin(ox, oy)
+            }
+        }
+        topBannerFrame.addView(ravenFlightBanner)
         root.addView(topBannerFrame)
 
         composeDrawer = buildComposeDrawer()
@@ -815,12 +993,53 @@ class RavenCenterActivity : AppCompatActivity() {
         listScroll.addView(listContainer)
         root.addView(listScroll)
 
-        setContentView(root)
+        root.setBackgroundColor(Color.TRANSPARENT)
+        val outerBackdrop = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#04060D"))
+        }
+        try {
+            assets.open("norse_art/hall_backdrop.png").use { inp ->
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = 2
+                    inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                }
+                val bmp = BitmapFactory.decodeStream(inp, null, opts)
+                if (bmp != null) {
+                    outerBackdrop.addView(ImageView(this).apply {
+                        setImageBitmap(bmp)
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        alpha = 0.11f
+                        layoutParams = FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                        )
+                    })
+                }
+            }
+        } catch (_: Exception) {}
+        outerBackdrop.addView(root, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+        ))
+        setContentView(outerBackdrop)
 
         handleIncomingShareExtras(intent)
-        refreshLocalFolderView()
+        bgIo.execute {
+            val dao = ThorDatabase.getDatabase(applicationContext).ravenMessageDao()
+            val swept = deduplicateLocalRavenVault(dao)
+            runOnUiThread {
+                refreshLocalFolderView()
+                if (swept > 0) {
+                    Toast.makeText(
+                        this@RavenCenterActivity,
+                        "Swept $swept duplicate dispatch${if (swept == 1) "" else "es"} — full messages restored.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
         syncWithCloudAndFlushOfflineQueue(showToast = false)
-        ravenFlightBanner?.triggerSwoop()
+        topBannerFrame.postDelayed({ ravenFlightBanner?.triggerSwoop() }, 450L)
     }
 
     override fun onDestroy() {
@@ -1327,8 +1546,9 @@ class RavenCenterActivity : AppCompatActivity() {
                     }
                     dao.upsert(merged)
                 }
+                deduplicateLocalRavenVault(dao)
                 runOnUiThread {
-                    statusSubTv.text = "\u16BA\u16B1 Synced Live \u2022 Sovereign Vault"
+                    statusSubTv.text = "\u25CF Sovereign Vault Live"
                     refreshLocalFolderView()
                     if (showToast) Toast.makeText(this, "Raven Dispatch synced!", Toast.LENGTH_SHORT).show()
                 }
@@ -1447,7 +1667,6 @@ class RavenCenterActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(10) }
-            RavenDispatchUiUtils.applySpringPress(this, 0.985f)
             setOnClickListener { openMessageDetailModal(item) }
         }
 
@@ -1522,7 +1741,7 @@ class RavenCenterActivity : AppCompatActivity() {
             ellipsize = TextUtils.TruncateAt.END
         })
 
-        if (item.body.length > 150 || item.body.count { it == '\n' } >= 3) {
+        if (item.body.length > 220 || item.body.count { it == '\n' } >= 4) {
             contentCol.addView(TextView(this).apply {
                 text = "Tap to read full dispatch \u203A"
                 setTextColor(Color.parseColor("#38BDF8"))
@@ -1683,11 +1902,11 @@ class RavenCenterActivity : AppCompatActivity() {
         }
 
         var dialogRef: AlertDialog? = null
-        val maxReaderScrollPx = (resources.displayMetrics.heightPixels * 0.54f).toInt().coerceAtLeast(dp(260))
+        val maxReaderScrollPx = (resources.displayMetrics.heightPixels * 0.50f).toInt().coerceAtLeast(dp(220))
 
         val outerSheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = pillBg("#070D19", "#F5B942", 2, 20)
+            background = pillBg("#070D19", "#D4A234", 2, 20)
             setPadding(dp(16), dp(16), dp(16), dp(14))
         }
 
@@ -1701,8 +1920,10 @@ class RavenCenterActivity : AppCompatActivity() {
         outerSheet.addView(TextView(this).apply {
             text = item.title
             setTextColor(Color.parseColor("#F8FAFC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(4), 0, dp(8))
         })
 
@@ -1753,36 +1974,97 @@ class RavenCenterActivity : AppCompatActivity() {
             outerSheet.addView(attScroll)
         }
 
+        // WO-289 Scroll Fix: Dedicated non-selectable body TextView inside a strictly bounded ScrollView
+        // (eliminates Android/OneUI setTextIsSelectable + SpannableStringBuilder touch-steal freeze).
+        val scrollMoreHint = TextView(this).apply {
+            text = "\u2713 Full dispatch shown"
+            setTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            visibility = View.VISIBLE
+            setPadding(0, dp(2), 0, dp(6))
+        }
+
+        fun refreshScrollCue(sv: View) {
+            when {
+                sv.canScrollVertically(1) -> {
+                    scrollMoreHint.text = "\u2193 Swipe up to read more"
+                    scrollMoreHint.setTextColor(Color.parseColor("#F5B942"))
+                }
+                sv.canScrollVertically(-1) -> {
+                    scrollMoreHint.text = "\u2713 End of dispatch"
+                    scrollMoreHint.setTextColor(Color.parseColor("#64748B"))
+                }
+                else -> {
+                    scrollMoreHint.text = "\u2713 Full dispatch shown"
+                    scrollMoreHint.setTextColor(Color.parseColor("#64748B"))
+                }
+            }
+        }
+
         val detailWrap = object : ScrollView(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val capped = View.MeasureSpec.makeMeasureSpec(maxReaderScrollPx, View.MeasureSpec.AT_MOST)
-                super.onMeasure(widthMeasureSpec, capped)
+                val parentMode = View.MeasureSpec.getMode(heightMeasureSpec)
+                val parentSize = View.MeasureSpec.getSize(heightMeasureSpec)
+                val cap = if (parentMode != View.MeasureSpec.UNSPECIFIED && parentSize > 0) {
+                    minOf(parentSize, maxReaderScrollPx)
+                } else {
+                    maxReaderScrollPx
+                }
+                super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(cap, View.MeasureSpec.AT_MOST))
             }
         }.apply {
             isVerticalScrollBarEnabled = true
             isScrollbarFadingEnabled = false
+            isSmoothScrollingEnabled = true
+            isNestedScrollingEnabled = true
+            overScrollMode = View.OVER_SCROLL_ALWAYS
+            scrollBarStyle = View.SCROLLBARS_INSIDE_INSET
             background = pillBg("#0B1324", "#1E293B", 1, 14)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(12), dp(10), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
+            ).apply { bottomMargin = dp(6) }
+            setOnTouchListener { v, ev ->
+                if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN || ev.actionMasked == android.view.MotionEvent.ACTION_MOVE) {
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                false
+            }
+            setOnScrollChangeListener { v, _, _, _, _ ->
+                refreshScrollCue(v)
+            }
         }
-        detailWrap.addView(TextView(this).apply {
+
+        val bodyTv = TextView(this).apply {
             text = RavenDispatchUiUtils.formatRavenMarkdown(item.body)
             setTextColor(Color.parseColor("#F1F5F9"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-            setLineSpacing(dp(2).toFloat(), 1.12f)
-            setTextIsSelectable(true)
-        })
+            setLineSpacing(dp(2).toFloat(), 1.14f)
+            movementMethod = null
+            setTextIsSelectable(false)
+            isClickable = false
+            isFocusable = false
+            isLongClickable = false
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        detailWrap.addView(bodyTv)
         outerSheet.addView(detailWrap)
+        outerSheet.addView(scrollMoreHint)
+
+        detailWrap.post { refreshScrollCue(detailWrap) }
 
         val modalPillsScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(12) }
+            ).apply { bottomMargin = dp(10) }
         }
         val modalPillsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         populateTacticalActionPills(modalPillsRow, item, includeReplyPill = false)
@@ -1873,6 +2155,10 @@ class RavenCenterActivity : AppCompatActivity() {
             .create()
         dialogRef.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
         dialogRef.show()
+        dialogRef.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.94f).toInt(),
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+        )
     }
 
     private fun makeActionPill(label: String, bgHex: String, strokeHex: String, onClick: () -> Unit): Button {
@@ -1907,15 +2193,28 @@ class RavenCenterActivity : AppCompatActivity() {
     }
 
     private fun buildRavenPedestalBadge(): FrameLayout {
-        val radiusPx = dp(10).toFloat()
+        val innerRad = dp(11).toFloat()
         return FrameLayout(this).apply {
-            background = pillBg("#091122", "#F5B942", 2, 12)
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.parseColor("#FEF08A"),
+                    Color.parseColor("#CA8A04"),
+                    Color.parseColor("#5A3907"),
+                    Color.parseColor("#EAB308"),
+                )
+            ).apply {
+                cornerRadius = dp(13).toFloat()
+            }
             setPadding(dp(2), dp(2), dp(2), dp(2))
+            elevation = dp(6).toFloat()
+
             val inner = FrameLayout(this@RavenCenterActivity).apply {
+                setBackgroundColor(Color.parseColor("#060A14"))
                 clipToOutline = true
                 outlineProvider = object : ViewOutlineProvider() {
                     override fun getOutline(view: View, outline: Outline) {
-                        outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
+                        outline.setRoundRect(0, 0, view.width, view.height, innerRad)
                     }
                 }
                 layoutParams = FrameLayout.LayoutParams(
@@ -1923,17 +2222,29 @@ class RavenCenterActivity : AppCompatActivity() {
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
             }
-            inner.addView(ImageView(this@RavenCenterActivity).apply {
-                setImageResource(R.drawable.raven_storm_base_hd)
+            val bOpts = BitmapFactory.Options().apply {
+                inSampleSize = 4
+                inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+            }
+            perchedBadgeBmp = try { BitmapFactory.decodeResource(resources, R.drawable.raven_storm_base_hd, bOpts) } catch (_: Exception) { null }
+            emptyBadgeBmp = try { BitmapFactory.decodeResource(resources, R.drawable.empty_pedestal_base_hd, bOpts) } catch (_: Exception) { null }
+            val pImg = ImageView(this@RavenCenterActivity).apply {
+                val initBmp = perchedBadgeBmp
+                if (initBmp != null) setImageBitmap(initBmp) else setImageResource(R.drawable.raven_storm_base_hd)
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
-            })
-            inner.addView(ImageView(this@RavenCenterActivity).apply {
-                setImageResource(R.drawable.raven_runes_gold_hd)
-                scaleType = ImageView.ScaleType.CENTER_CROP
+            }
+            pedestalImgView = pImg
+            inner.addView(pImg)
+            inner.addView(View(this@RavenCenterActivity).apply {
+                background = GradientDrawable().apply {
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(1), Color.parseColor("#66FEF08A"))
+                    cornerRadius = innerRad
+                }
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT

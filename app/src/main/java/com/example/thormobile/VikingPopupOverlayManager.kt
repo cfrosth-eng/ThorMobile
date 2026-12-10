@@ -722,6 +722,14 @@ object VikingPopupOverlayManager {
         )
         val tidyText = extractAndPopulateRavenLinks(lastRavenMessage, lastRavenLinks)
         subtitleView?.text = RavenDispatchUiUtils.formatRavenMarkdown(tidyText)
+        subtitleView?.requestLayout()
+        ravenBodyScroll?.requestLayout()
+        popupView?.let { v ->
+            v.requestLayout()
+            if (v.parent != null) {
+                try { windowManager?.updateViewLayout(v, popupParams) } catch (_: Exception) {}
+            }
+        }
         ravenBodyScroll?.post { ravenBodyScroll?.scrollTo(0, 0) }
     }
 
@@ -1297,7 +1305,8 @@ object VikingPopupOverlayManager {
                 val repTitle = cleanShortTitle(replyPopup.optString("title", "Raven Message"))
                 val repBody = replyPopup.optString("body", "")
                 val repLinks = replyPopup.optJSONArray("links")
-                val rKey = "${repId}_REPLY"
+                val canonicalId = replyPopup.optString("msg_id", "").trim()
+                val rKey = canonicalId.ifBlank { "${repId}_REPLY" }
                 if (dismissedStagedKey != rKey) {
                     if (lastRavenKey != rKey) {
                         val ctx = appCtx
@@ -1788,17 +1797,18 @@ object VikingPopupOverlayManager {
         }
         rootCard.addView(progressBar)
 
-        val maxBodyScrollPx = (ctx.resources.displayMetrics.heightPixels * 0.54f).toInt().coerceAtLeast(dp(ctx, 260))
         ravenBodyScroll = object : android.widget.ScrollView(ctx) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val cappedSpec = View.MeasureSpec.makeMeasureSpec(maxBodyScrollPx, View.MeasureSpec.AT_MOST)
+                val liveMaxPx = (ctx.resources.displayMetrics.heightPixels * 0.42f).toInt().coerceAtLeast(dp(ctx, 190))
+                val cappedSpec = View.MeasureSpec.makeMeasureSpec(liveMaxPx, View.MeasureSpec.AT_MOST)
                 super.onMeasure(widthMeasureSpec, cappedSpec)
             }
         }.apply {
             isVerticalScrollBarEnabled = true
             isScrollbarFadingEnabled = false
+            isSmoothScrollingEnabled = true
             isNestedScrollingEnabled = true
-            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            overScrollMode = View.OVER_SCROLL_ALWAYS
             setOnTouchListener { v, ev ->
                 if (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_MOVE) {
                     v.parent?.requestDisallowInterceptTouchEvent(true)
@@ -1826,6 +1836,11 @@ object VikingPopupOverlayManager {
             setTextColor(Color.parseColor("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setLineSpacing(dp(ctx, 2).toFloat(), 1.08f)
+            movementMethod = null
+            setTextIsSelectable(false)
+            isClickable = false
+            isFocusable = false
+            isLongClickable = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2453,7 +2468,15 @@ object VikingPopupOverlayManager {
                         currentEventKey = ent.msgId
                         titleView?.text = cleanShortTitle(ent.title)
                         val tidy = extractAndPopulateRavenLinks(ent.body, linksArr)
-                        subtitleView?.text = tidy
+                        subtitleView?.text = RavenDispatchUiUtils.formatRavenMarkdown(tidy)
+                        subtitleView?.requestLayout()
+                        ravenBodyScroll?.requestLayout()
+                        popupView?.let { v ->
+                            v.requestLayout()
+                            if (v.parent != null) {
+                                try { windowManager?.updateViewLayout(v, popupParams) } catch (_: Exception) {}
+                            }
+                        }
                         ravenBodyScroll?.post { ravenBodyScroll?.scrollTo(0, 0) }
                         Toast.makeText(ctx, "🦅 Thor replied!", Toast.LENGTH_SHORT).show()
                     }
