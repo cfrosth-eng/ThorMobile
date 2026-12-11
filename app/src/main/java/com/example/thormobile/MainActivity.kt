@@ -436,6 +436,47 @@ class MainActivity : AppCompatActivity() {
             }
             list?.take(6)?.forEach { sharedUris.add(it.toString()) }
         }
+        // WO-259: 1-Tap Android Share->Thor YouTube Instant Breakdown (detached thread so finish() never cancels it)
+        val ytUrlMatch = Regex(
+            """https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?[^\s]+|shorts/[A-Za-z0-9_-]{11}[^\s]*|live/[A-Za-z0-9_-]{11}[^\s]*)|youtu\.be/[A-Za-z0-9_-]{11}[^\s]*)""",
+            RegexOption.IGNORE_CASE,
+        ).find(sharedText)?.value
+        if (ytUrlMatch != null && sharedUris.isEmpty()) {
+            src.action = ""
+            val appCtx = applicationContext
+            Toast.makeText(appCtx, "⚡ Thor is breaking down that YouTube video...", Toast.LENGTH_SHORT).show()
+            try {
+                VikingPopupOverlayManager.start(appCtx, CLOUD_URL)
+                VikingPopupOverlayManager.enableFastReplyWatchPoll(appCtx, CLOUD_URL, 45_000L)
+            } catch (_: Exception) {}
+            Thread {
+                try {
+                    val encUrl = java.net.URLEncoder.encode(ytUrlMatch, "UTF-8")
+                    val conn = (java.net.URL("$CLOUD_URL/api/youtube-breakdown?url=$encUrl").openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 10_000
+                        readTimeout = 45_000
+                        setRequestProperty("X-Thor-Key", SOVEREIGN_TOKEN)
+                        setRequestProperty("User-Agent", "ThorMobileYouTubeShare/259")
+                    }
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    if (code in 200..299) {
+                        VikingPopupOverlayManager.pollNow(appCtx, CLOUD_URL)
+                    } else {
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            Toast.makeText(appCtx, "Thor YouTube breakdown returned HTTP $code", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } catch (_: Exception) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        Toast.makeText(appCtx, "Thor YouTube breakdown timed out — check Raven Center", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.apply { isDaemon = true; name = "ThorYouTubeShare"; start() }
+            finish()
+            return
+        }
         if (sharedText.isNotEmpty() || sharedUris.isNotEmpty()) {
             val rcIntent = Intent(this, RavenCenterActivity::class.java).apply {
                 putExtra(RavenCenterActivity.EXTRA_OPEN_COMPOSE, true)
