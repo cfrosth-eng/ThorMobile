@@ -54,6 +54,7 @@ import kotlin.math.sin
 import kotlin.random.Random
 
 object VikingPopupOverlayManager {
+    private const val SOVEREIGN_TOKEN = "9d943a8005992357c7d6ca29278e803b80521c4d0d703e1ad74fb141ac050d19"
     private const val TAG = "VikingPopupHerald"
     @Volatile private var polling = false
     private var appCtx: Context? = null
@@ -114,6 +115,15 @@ object VikingPopupOverlayManager {
     @Volatile private var lastRavenLinks: JSONArray? = null
 
     private val http = OkHttpClient.Builder()
+        .addInterceptor { chain ->
+            val orig = chain.request()
+            val req = if (orig.url.host.endsWith("thegodofthunder.com") && orig.header("X-Thor-Key") == null) {
+                orig.newBuilder().header("X-Thor-Key", SOVEREIGN_TOKEN).build()
+            } else {
+                orig
+            }
+            chain.proceed(req)
+        }
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .build()

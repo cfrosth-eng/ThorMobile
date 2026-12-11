@@ -20,6 +20,7 @@ import kotlin.math.min
 import kotlin.math.round
 
 object ObdLinkAutoWatchdog {
+    private const val SOVEREIGN_TOKEN = "9d943a8005992357c7d6ca29278e803b80521c4d0d703e1ad74fb141ac050d19"
     private const val TAG = "ObdLinkEdgeAgent"
     private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private val CR_STR = 13.toChar().toString()
@@ -31,6 +32,15 @@ object ObdLinkAutoWatchdog {
     private val ringBuffer = LinkedList<String>()
     private val reportedFaultsThisDrive = HashSet<String>()
     private val http = OkHttpClient.Builder()
+        .addInterceptor { chain ->
+            val orig = chain.request()
+            val req = if (orig.url.host.endsWith("thegodofthunder.com") && orig.header("X-Thor-Key") == null) {
+                orig.newBuilder().header("X-Thor-Key", SOVEREIGN_TOKEN).build()
+            } else {
+                orig
+            }
+            chain.proceed(req)
+        }
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
