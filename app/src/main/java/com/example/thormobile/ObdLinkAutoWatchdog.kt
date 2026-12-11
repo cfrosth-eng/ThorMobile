@@ -338,6 +338,7 @@ object ObdLinkAutoWatchdog {
                 var maxAbsLtft2 = 0.0
                 var samplesCollected = 0
                 var startupSnapshotSent = false
+                var runningPreflightSent = false
                 var consecutiveBusErrors = 0
                 var lastValidFrame = ""
 
@@ -583,9 +584,24 @@ object ObdLinkAutoWatchdog {
 
                             if (!startupSnapshotSent) {
                                 startupSnapshotSent = true
+                                val pfLabel = if (rpm < 300.0) {
+                                    "WO-197 Pre-Flight Scan (KOEO Resting)"
+                                } else {
+                                    runningPreflightSent = true
+                                    "WO-197 Pre-Flight Scan"
+                                }
+                                Log.i(TAG, "Running silent $pfLabel for $detectedVin...")
                                 executeFullDtcAndMode06Scan(
                                     serverBaseUrl, outs, ins, detectedVin, isHemiV8, frame,
-                                    "Initial Connect Scan"
+                                    pfLabel
+                                )
+                            } else if (!runningPreflightSent && rpm >= 450.0 && samplesCollected >= 4) {
+                                // Engine started after KOEO connect: capture post-start alternator + fuel-trim baseline once
+                                runningPreflightSent = true
+                                Log.i(TAG, "Running silent WO-197 Pre-Flight Scan (Post-Start Running) for $detectedVin...")
+                                executeFullDtcAndMode06Scan(
+                                    serverBaseUrl, outs, ins, detectedVin, isHemiV8, frame,
+                                    "WO-197 Pre-Flight Scan (Post-Start Running)"
                                 )
                             } else if (cloudWatchdogMode == "live" || (rpm > 0.0 && cycle % 4 == 0) || samplesCollected <= 2) {
                                 reportToThor(
