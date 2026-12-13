@@ -130,6 +130,9 @@ class FloatingThorService : Service() {
         private const val KEY_BOSS_PHONE = "boss_phone_fallback"
 
         const val ACTION_THOR_RESUME_MIC = "com.example.thormobile.ACTION_THOR_RESUME_MIC"
+        const val ACTION_PAUSE_MIC_FOR_SAGA = "com.example.thormobile.ACTION_PAUSE_MIC_FOR_SAGA"
+        const val ACTION_RESUME_MIC_AFTER_SAGA = "com.example.thormobile.ACTION_RESUME_MIC_AFTER_SAGA"
+        @Volatile var pausedForSaga: Boolean = false
         @Volatile var canAutoResumeMic: Boolean = false
 
         private val FLUSH_MARKER: ByteString =
@@ -744,6 +747,22 @@ class FloatingThorService : Service() {
                 message = "60fps mesh Raven, continuous C1 spline flight, rich 24k 6:00 funnel drip, and full-bottom growing molten gold pile active in silent mode, Boss.",
                 eventKeyOverride = "RAVEN_SILENT_${System.currentTimeMillis()}"
             )
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_PAUSE_MIC_FOR_SAGA) {
+            if (!isStandby) {
+                pausedForSaga = true
+                toggleStandby()
+            }
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_RESUME_MIC_AFTER_SAGA) {
+            if (pausedForSaga) {
+                pausedForSaga = false
+                if (isStandby && !userRequestedStop) {
+                    toggleStandby()
+                }
+            }
             return START_STICKY
         }
         if (intent?.action == ACTION_THOR_RESUME_MIC) {

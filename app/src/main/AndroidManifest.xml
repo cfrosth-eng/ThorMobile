@@ -153,6 +153,13 @@
             android:label="Thor Health Cam"
             android:theme="@style/Theme.AppCompat.NoActionBar" />
 
+        <activity
+            android:name=".SagaInterpreterActivity"
+            android:exported="false"
+            android:label="Saga Interpreter"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.AppCompat.NoActionBar" />
+
     </application>
 
 </manifest>

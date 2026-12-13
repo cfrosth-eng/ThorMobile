@@ -49,6 +49,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private var voiceOrbRefs: OrbTileRefs? = null
+    private var sagaOrbRefs: OrbTileRefs? = null
     private var displayShareOrbRefs: OrbTileRefs? = null
     private var torchOrbRefs: OrbTileRefs? = null
     private var rearCamOrbRefs: OrbTileRefs? = null
@@ -161,10 +162,8 @@ class MainActivity : AppCompatActivity() {
         root.addView(buildMjolnirPedestalHero())
 
         // ====================================================================
-        // 3. 2-COLUMN STRAIGHT-DOWN CLASSIC ROUND FLOATING ORB GRID (10 APPS)
+        // 3. 5-SECTION NORSE COMMAND DECK (22 ORBS — WO-296 REORGANIZED)
         // ====================================================================
-        root.addView(buildNorseSectionDivider("ᛟ   COMMAND ORBS   ᛟ"))
-
         val orbGrid = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
@@ -173,7 +172,10 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Row 1: Floating Thor + Raven Mail
+        // --- SECTION 1: VOICE & COMMS (Instant Road Access) ---
+        orbGrid.addView(buildNorseSectionDivider("ᚫ   VOICE & COMMS   ᚫ"))
+
+        // Row 1: Floating Thor + Saga Interpreter (Standalone ON/OFF without waking Thor)
         val (voiceCard, voiceRefs) = buildClassicOrbTile(
             label = "Floating Thor",
             iconRes = R.drawable.orb_classic_gold,
@@ -182,6 +184,18 @@ class MainActivity : AppCompatActivity() {
         ) { toggleFloatingThorOverlay() }
         voiceOrbRefs = voiceRefs
 
+        val (sagaCard, sagaRefs) = buildClassicOrbTile(
+            label = "Saga Interpreter",
+            iconRes = R.drawable.orb_classic_cyan,
+            accentHex = "#22D3EE",
+            initialStatus = if (SagaInterpreterActivity.isSagaSessionActive) "LIVE" else "OFF",
+        ) {
+            startActivity(Intent(this@MainActivity, SagaInterpreterActivity::class.java))
+        }
+        sagaOrbRefs = sagaRefs
+        orbGrid.addView(buildTwoColRow(voiceCard, sagaCard))
+
+        // Row 2: Raven Dispatch + Thor Chat
         val (ravenCard, ravenRefs) = buildClassicOrbTile(
             label = "Raven Dispatch",
             iconRes = R.drawable.orb_classic_crimson,
@@ -190,9 +204,21 @@ class MainActivity : AppCompatActivity() {
         ) { startActivity(Intent(this, RavenCenterActivity::class.java)) }
         ravenOrbRefs = ravenRefs
         ravenCenterBadgeTv = ravenRefs.statusPill
-        orbGrid.addView(buildTwoColRow(voiceCard, ravenCard))
 
-        // Row 2: Display Share + Rear Camera
+        val (chatCard, _) = buildClassicOrbTile(
+            label = "Thor Chat",
+            iconRes = R.drawable.orb_classic_sapphire,
+            accentHex = "#3B82F6",
+            initialStatus = null,
+        ) {
+            openInBrowser("$CLOUD_URL/chat?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+        }
+        orbGrid.addView(buildTwoColRow(ravenCard, chatCard))
+
+        // --- SECTION 2: LIVE HARDWARE & ROAD (Driving Tools) ---
+        orbGrid.addView(buildNorseSectionDivider("ᚦ   LIVE HARDWARE & ROAD   ᚦ"))
+
+        // Row 3: Display Share + Rear Camera
         val (dsCard, dsRefs) = buildClassicOrbTile(
             label = "Display Share",
             iconRes = R.drawable.orb_classic_cyan,
@@ -229,7 +255,7 @@ class MainActivity : AppCompatActivity() {
         rearCamOrbRefs = camRefs
         orbGrid.addView(buildTwoColRow(dsCard, camCard))
 
-        // Row 3: Flashlight + Screensaver
+        // Row 4: Flashlight + OBD Reader
         val (torchCard, torchRefs) = buildClassicOrbTile(
             label = "Flashlight",
             iconRes = R.drawable.orb_classic_amber,
@@ -242,61 +268,6 @@ class MainActivity : AppCompatActivity() {
         }
         torchOrbRefs = torchRefs
 
-        val (ssCard, _) = buildClassicOrbTile(
-            label = "Screensaver",
-            iconRes = R.drawable.orb_classic_silver,
-            accentHex = "#F8FAFC",
-            initialStatus = null,
-        ) {
-            startActivity(Intent(this@MainActivity, ThorScreensaverActivity::class.java))
-        }
-        orbGrid.addView(buildTwoColRow(torchCard, ssCard))
-
-        // Row 4: 3D Sanctum (Hot Neon Rose-Pink) + Thor Chat (Electric Royal Cobalt Blue)
-        val (sanctumCard, _) = buildClassicOrbTile(
-            label = "3D Sanctum",
-            iconRes = R.drawable.orb_classic_magenta,
-            accentHex = "#EC4899",
-            initialStatus = null,
-        ) {
-            openInBrowser("$CLOUD_URL/notes?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
-        }
-
-        val (chatCard, _) = buildClassicOrbTile(
-            label = "Thor Chat",
-            iconRes = R.drawable.orb_classic_sapphire,
-            accentHex = "#3B82F6",
-            initialStatus = null,
-        ) {
-            openInBrowser("$CLOUD_URL/chat?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
-        }
-        orbGrid.addView(buildTwoColRow(sanctumCard, chatCard))
-
-        // Row 5: Runic Altar (Deep Amethyst Violet) + Saver Setup (Warm Sunset Coral)
-        val (altarCard, _) = buildClassicOrbTile(
-            label = "Runic Altar",
-            iconRes = R.drawable.orb_classic_purple,
-            accentHex = "#A855F7",
-            initialStatus = null,
-        ) {
-            openInBrowser("$CLOUD_URL/observatory?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
-        }
-
-        val (setupCard, _) = buildClassicOrbTile(
-            label = "Saver Setup",
-            iconRes = R.drawable.orb_classic_coral,
-            accentHex = "#FB7185",
-            initialStatus = null,
-        ) {
-            try {
-                startActivity(Intent(Settings.ACTION_DREAM_SETTINGS))
-            } catch (_: Exception) {
-                startActivity(Intent(Settings.ACTION_DISPLAY_SETTINGS))
-            }
-        }
-        orbGrid.addView(buildTwoColRow(altarCard, setupCard))
-
-        // Row 6: OBD Reader (Burnished Copper-Bronze) + Blueprint Room (Bright Mint Teal) (WO-236)
         val (obdCard, _) = buildClassicOrbTile(
             label = "OBD Reader",
             iconRes = R.drawable.orb_classic_bronze,
@@ -305,37 +276,9 @@ class MainActivity : AppCompatActivity() {
         ) {
             openInBrowser("$CLOUD_URL/obd?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
         }
+        orbGrid.addView(buildTwoColRow(torchCard, obdCard))
 
-        val (blueprintCard, _) = buildClassicOrbTile(
-            label = "Blueprint Room",
-            iconRes = R.drawable.orb_classic_teal,
-            accentHex = "#14B8A6",
-            initialStatus = null,
-        ) {
-            openInBrowser("$CLOUD_URL/blueprint?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
-        }
-        orbGrid.addView(buildTwoColRow(obdCard, blueprintCard))
-
-        // Row 7: Thought Process (Electric Acid Lime) + Scheduled Tasks (Electric Neon Orchid) (WO-263 / WO-265)
-        val (thoughtsCard, _) = buildClassicOrbTile(
-            label = "Thought Process",
-            iconRes = R.drawable.orb_classic_lime,
-            accentHex = "#A3E635",
-            initialStatus = "LIVE",
-        ) {
-            openInBrowser("$CLOUD_URL/thoughts?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
-        }
-        val (tasksCard, tasksRefs) = buildClassicOrbTile(
-            label = "Scheduled Tasks",
-            iconRes = R.drawable.orb_classic_orchid,
-            accentHex = "#D946EF",
-            initialStatus = "24/7",
-        ) {
-            openInBrowser("$CLOUD_URL/tasks?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
-        }
-        orbGrid.addView(buildTwoColRow(thoughtsCard, tasksCard))
-
-        // Row 8: WO-258 Local-First Reflex Toggle + WO-256 Live Road Signal Telemetry
+        // Row 5: Local Reflex + Road Signal
         val initReflexOn = ThorLocalReflexRouter.isLocalFirstEnabled(this)
         val (reflexCard, reflexRefs) = buildClassicOrbTile(
             label = "Local Reflex",
@@ -368,7 +311,10 @@ class MainActivity : AppCompatActivity() {
         roadSignalOrbRefs = signalRefs
         orbGrid.addView(buildTwoColRow(reflexCard, signalCard))
 
-        // Row 9: Master Build D (WO-232 + WO-233) Health Cam (Pictures/Thor_Food) + Holistic Health Hub
+        // --- SECTION 3: HEALTH & AUTOMATION (Daily Tracking) ---
+        orbGrid.addView(buildNorseSectionDivider("ᛟ   HEALTH & AUTOMATION   ᛟ"))
+
+        // Row 6: Health Cam + Health Hub
         val pendingHealthCnt = ThorHealthCameraActivity.getPendingCount(this)
         val (healthCamCard, _) = buildClassicOrbTile(
             label = "Health Cam",
@@ -389,7 +335,30 @@ class MainActivity : AppCompatActivity() {
         }
         orbGrid.addView(buildTwoColRow(healthCamCard, healthHubCard))
 
-        // Row 10: WO-293 Asgardian Security (Norse Shield Room + On-Demand Live Security Scan)
+        // Row 7: Scheduled Tasks + Thought Process
+        val (tasksCard, tasksRefs) = buildClassicOrbTile(
+            label = "Scheduled Tasks",
+            iconRes = R.drawable.orb_classic_orchid,
+            accentHex = "#D946EF",
+            initialStatus = "24/7",
+        ) {
+            openInBrowser("$CLOUD_URL/tasks?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+        }
+
+        val (thoughtsCard, _) = buildClassicOrbTile(
+            label = "Thought Process",
+            iconRes = R.drawable.orb_classic_lime,
+            accentHex = "#A3E635",
+            initialStatus = "LIVE",
+        ) {
+            openInBrowser("$CLOUD_URL/thoughts?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+        }
+        orbGrid.addView(buildTwoColRow(tasksCard, thoughtsCard))
+
+        // --- SECTION 4: SECURITY & REALMS (System & Web Rooms) ---
+        orbGrid.addView(buildNorseSectionDivider("ᛉ   SECURITY & REALMS   ᛉ"))
+
+        // Row 8: Asgard Security + Security Scan
         val (asgardSecCard, asgardSecRefs) = buildClassicOrbTile(
             label = "Asgard Security",
             iconRes = R.drawable.orb_classic_indigo,
@@ -475,6 +444,73 @@ class MainActivity : AppCompatActivity() {
         }
         orbGrid.addView(buildTwoColRow(asgardSecCard, secScanCard))
         refreshAsgardBadge(false)
+
+        // Row 9: 3D Sanctum + Runic Altar
+        val (sanctumCard, _) = buildClassicOrbTile(
+            label = "3D Sanctum",
+            iconRes = R.drawable.orb_classic_magenta,
+            accentHex = "#EC4899",
+            initialStatus = null,
+        ) {
+            openInBrowser("$CLOUD_URL/notes?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+        }
+
+        val (altarCard, _) = buildClassicOrbTile(
+            label = "Runic Altar",
+            iconRes = R.drawable.orb_classic_purple,
+            accentHex = "#A855F7",
+            initialStatus = null,
+        ) {
+            openInBrowser("$CLOUD_URL/observatory?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+        }
+        orbGrid.addView(buildTwoColRow(sanctumCard, altarCard))
+
+        // Row 10: Blueprint Room + Saga Logbook
+        val (blueprintCard, _) = buildClassicOrbTile(
+            label = "Blueprint Room",
+            iconRes = R.drawable.orb_classic_teal,
+            accentHex = "#14B8A6",
+            initialStatus = null,
+        ) {
+            openInBrowser("$CLOUD_URL/blueprint?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+        }
+
+        val (sagaLogCard, _) = buildClassicOrbTile(
+            label = "Saga Logbook",
+            iconRes = R.drawable.orb_classic_orchid,
+            accentHex = "#22D3EE",
+            initialStatus = "LOG",
+        ) {
+            openInBrowser("$CLOUD_URL/saga-log?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+        }
+        orbGrid.addView(buildTwoColRow(blueprintCard, sagaLogCard))
+
+        // --- SECTION 5: DISPLAY & SETUP (Bottom Parked Controls) ---
+        orbGrid.addView(buildNorseSectionDivider("ᛊ   DISPLAY & SETUP   ᛊ"))
+
+        // Row 11: Screensaver + Saver Setup
+        val (ssCard, _) = buildClassicOrbTile(
+            label = "Screensaver",
+            iconRes = R.drawable.orb_classic_silver,
+            accentHex = "#F8FAFC",
+            initialStatus = null,
+        ) {
+            startActivity(Intent(this@MainActivity, ThorScreensaverActivity::class.java))
+        }
+
+        val (setupCard, _) = buildClassicOrbTile(
+            label = "Saver Setup",
+            iconRes = R.drawable.orb_classic_coral,
+            accentHex = "#FB7185",
+            initialStatus = null,
+        ) {
+            try {
+                startActivity(Intent(Settings.ACTION_DREAM_SETTINGS))
+            } catch (_: Exception) {
+                startActivity(Intent(Settings.ACTION_DISPLAY_SETTINGS))
+            }
+        }
+        orbGrid.addView(buildTwoColRow(ssCard, setupCard))
 
         // WO-265: Live glowing active-task count / VPS reboot indicator on Scheduled Tasks orb
         kotlin.concurrent.thread(start = true, isDaemon = true) {
@@ -1004,7 +1040,8 @@ class MainActivity : AppCompatActivity() {
             (if (ThorDisplayShareService.isDisplayShareActive) 2 else 0) or
             (if (ThorFlashlightAndLensService.isTorchOn) 4 else 0) or
             (if (ThorFlashlightAndLensService.isRearCameraActive) 8 else 0) or
-            (if (localReflexOn) 16 else 0)
+            (if (localReflexOn) 16 else 0) or
+            (if (SagaInterpreterActivity.isSagaSessionActive) 32 else 0)
         if (!force && stateMask == lastUiStateMask && sigKey == lastSignalBadgeKey) return
         lastUiStateMask = stateMask
         lastSignalBadgeKey = sigKey
@@ -1018,6 +1055,19 @@ class MainActivity : AppCompatActivity() {
                 if (on) "#0A2F1C" else "#2A1215",
                 if (on) "#22C55E" else "#EF4444",
                 if (on) "#86EFAC" else "#FCA5A5",
+            )
+        }
+
+        sagaOrbRefs?.let { refs ->
+            val on = SagaInterpreterActivity.isSagaSessionActive
+            refs.ringFrame.background = makeOrbRingDrawable(if (on) "#22C55E" else "#22D3EE", if (on) 3 else 2)
+            refs.card.background = makeNorsePanelDrawable(if (on) "#CC082315" else "#CC0A1120", if (on) "#6622C55E" else "#4422D3EE", 18)
+            styleStatusPill(
+                refs.statusPill,
+                if (on) "LIVE" else "OFF",
+                if (on) "#0A2F1C" else "#0F172A",
+                if (on) "#22C55E" else "#22D3EE",
+                if (on) "#86EFAC" else "#A5F3FC",
             )
         }
 
