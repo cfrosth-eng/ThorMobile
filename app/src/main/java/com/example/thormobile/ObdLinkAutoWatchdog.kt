@@ -94,8 +94,17 @@ object ObdLinkAutoWatchdog {
         } catch (_: Exception) {}
     }
 
+    // WO-304: SAE J1979 Mode $02 replies are "42 <PID> <FRAME_NO=00> <DATA...>" — must skip frame-number byte!
+    private fun extractMode02DataBytes(raw: String, pidHex: String): List<Int> {
+        val pUp = pidHex.uppercase()
+        val withFrame = extractDataBytes(raw, "42${pUp}00")
+        if (withFrame.isNotEmpty()) return withFrame
+        val plain = extractDataBytes(raw, "42$pUp")
+        return if (plain.size >= 2 && plain[0] == 0x00) plain.drop(1) else emptyList()
+    }
+
     private fun decodeMode02Dtc(raw: String): String {
-        val bytes = extractDataBytes(raw, "4202")
+        val bytes = extractMode02DataBytes(raw, "02")
         if (bytes.size < 2) return ""
         val b1 = bytes[0]
         val b2 = bytes[1]
@@ -118,28 +127,29 @@ object ObdLinkAutoWatchdog {
         val ff = JSONObject()
         try {
             val dtc02 = decodeMode02Dtc(sendAtCommand(outs, ins, "020200", 1200L))
-            if (dtc02.isNotEmpty()) ff.put("dtc", dtc02)
-            val rLoad = extractDataBytes(sendAtCommand(outs, ins, "020400", 900L), "4204")
+            if (dtc02.isEmpty()) return ff // No valid Mode $02 freeze-frame DTC stored
+            ff.put("dtc", dtc02)
+            val rLoad = extractMode02DataBytes(sendAtCommand(outs, ins, "020400", 900L), "04")
             if (rLoad.isNotEmpty()) ff.put("load_pct", round((rLoad[0] * 100.0 / 255.0) * 10.0) / 10.0)
-            val rCool = extractDataBytes(sendAtCommand(outs, ins, "020500", 900L), "4205")
-            if (rCool.isNotEmpty()) ff.put("coolant_f", round((((rCool[0] - 40) * 9.0 / 5.0) + 32.0) * 10.0) / 10.0)
-            val rSt1 = extractDataBytes(sendAtCommand(outs, ins, "020600", 850L), "4206")
-            if (rSt1.isNotEmpty()) ff.put("stft_b1", round(((rSt1[0] - 128) * 100.0 / 128.0) * 10.0) / 10.0)
-            val rLt1 = extractDataBytes(sendAtCommand(outs, ins, "020700", 850L), "4207")
-            if (rLt1.isNotEmpty()) ff.put("ltft_b1", round(((rLt1[0] - 128) * 100.0 / 128.0) * 10.0) / 10.0)
-            val rSt2 = extractDataBytes(sendAtCommand(outs, ins, "020800", 850L), "4208")
-            if (rSt2.isNotEmpty()) ff.put("stft_b2", round(((rSt2[0] - 128) * 100.0 / 128.0) * 10.0) / 10.0)
-            val rLt2 = extractDataBytes(sendAtCommand(outs, ins, "020900", 850L), "4209")
-            if (rLt2.isNotEmpty()) ff.put("ltft_b2", round(((rLt2[0] - 128) * 100.0 / 128.0) * 10.0) / 10.0)
-            val rMap = extractDataBytes(sendAtCommand(outs, ins, "020B00", 850L), "420B")
+            val rCool = extractMode02DataBytes(sendAtCommand(outs, ins, "020500", 900L), "05")
+            if (rCool.isNotEmpty() && rCool[0] > 0) ff.put("coolant_f", round((((rCool[0] - 40) * 9.0 / 5.0) + 32.0) * 10.0) / 10.0)
+            val rSt1 = extractMode02DataBytes(sendAtCommand(outs, ins, "020600", 850L), "06")
+            if (rSt1.isNotEmpty() && rSt1[0] > 0) ff.put("stft_b1", round(((rSt1[0] - 128) * 100.0 / 128.0) * 10.0) / 10.0)
+            val rLt1 = extractMode02DataBytes(sendAtCommand(outs, ins, "020700", 850L), "07")
+            if (rLt1.isNotEmpty() && rLt1[0] > 0) ff.put("ltft_b1", round(((rLt1[0] - 128) * 100.0 / 128.0) * 10.0) / 10.0)
+            val rSt2 = extractMode02DataBytes(sendAtCommand(outs, ins, "020800", 850L), "08")
+            if (rSt2.isNotEmpty() && rSt2[0] > 0) ff.put("stft_b2", round(((rSt2[0] - 128) * 100.0 / 128.0) * 10.0) / 10.0)
+            val rLt2 = extractMode02DataBytes(sendAtCommand(outs, ins, "020900", 850L), "09")
+            if (rLt2.isNotEmpty() && rLt2[0] > 0) ff.put("ltft_b2", round(((rLt2[0] - 128) * 100.0 / 128.0) * 10.0) / 10.0)
+            val rMap = extractMode02DataBytes(sendAtCommand(outs, ins, "020B00", 850L), "0B")
             if (rMap.isNotEmpty()) ff.put("map_kpa", rMap[0])
-            val rRpm = extractDataBytes(sendAtCommand(outs, ins, "020C00", 900L), "420C")
+            val rRpm = extractMode02DataBytes(sendAtCommand(outs, ins, "020C00", 900L), "0C")
             if (rRpm.size >= 2) ff.put("rpm", ((rRpm[0] * 256 + rRpm[1]) / 4))
-            val rSpd = extractDataBytes(sendAtCommand(outs, ins, "020D00", 850L), "420D")
-            if (rSpd.isNotEmpty()) ff.put("speed_mph", (rSpd[0] * 0.621371).toInt())
-            val rMaf = extractDataBytes(sendAtCommand(outs, ins, "021000", 850L), "4210")
+            val rSpd = extractMode02DataBytes(sendAtCommand(outs, ins, "020D00", 850L), "0D")
+            if (rSpd.isNotEmpty() && rSpd[0] < 254) ff.put("speed_mph", (rSpd[0] * 0.621371).toInt())
+            val rMaf = extractMode02DataBytes(sendAtCommand(outs, ins, "021000", 850L), "10")
             if (rMaf.size >= 2) ff.put("maf_gps", round(((rMaf[0] * 256 + rMaf[1]) / 100.0) * 100.0) / 100.0)
-            val rTps = extractDataBytes(sendAtCommand(outs, ins, "021100", 850L), "4211")
+            val rTps = extractMode02DataBytes(sendAtCommand(outs, ins, "021100", 850L), "11")
             if (rTps.isNotEmpty()) ff.put("tps_pct", round((rTps[0] * 100.0 / 255.0) * 10.0) / 10.0)
         } catch (_: Exception) {}
         return ff
@@ -586,7 +596,21 @@ object ObdLinkAutoWatchdog {
 
                             val rpm = decodeRpmOrNull(rpmRaw) ?: 0.0
                             val coolantF = if (hasValidEcuHex(coolantRaw, "4105")) decodeCoolantF(coolantRaw) else 75.0
-                            val speedMph = ((decodeSingleByteOrNull(sendAtCommand(outs, ins, "010D", 900L), "410D") ?: 0) * 0.621371).toInt()
+                            // WO-304: Filter invalid GM bus-sleep 0xFE/0xFF (158 MPH) speed bytes & sync PCM 0142 volts in same cycle as ATRV
+                            val rawSpdByte = decodeSingleByteOrNull(sendAtCommand(outs, ins, "010D", 900L), "410D")
+                            val speedMph = if (rawSpdByte == null || rawSpdByte >= 254 || (rpm < 200.0 && rawSpdByte > 10)) 0 else (rawSpdByte * 0.621371).toInt()
+                            if (ecuResponding) {
+                                val vModSync = decodeControlModuleVolts(sendAtCommand(outs, ins, "0142", 750L))
+                                if (vModSync > 5.0) pcmVolts = vModSync
+                            } else {
+                                // ECU bus asleep / key OFF: clear stale running values so no fake ground-drop or MAF-at-0-RPM triggers fire
+                                pcmVolts = volts
+                                mafGps = 0.0
+                                loadPct = 0.0
+                                tpsPct = 0.0
+                                railPsi = 0.0
+                                evapPurgePct = 0.0
+                            }
                             val stft1 = decodeFuelTrimPct(sendAtCommand(outs, ins, "0106", 900L), "4106")
                             val ltft1 = decodeFuelTrimPct(sendAtCommand(outs, ins, "0107", 900L), "4107")
                             val stft2 = decodeFuelTrimPct(sendAtCommand(outs, ins, "0108", 900L), "4108")

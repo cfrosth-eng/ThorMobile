@@ -71,7 +71,8 @@ object ObdGmEnhancedScanner {
         CanModuleSpec("DDM",   "Driver Door Module",             "SW_CAN", "24B", "64B"),
         CanModuleSpec("IPC",   "Instrument Panel Cluster",       "SW_CAN", "24C", "64C"),
         CanModuleSpec("PDM",   "Passenger Door Module",          "SW_CAN", "24D", "64D"),
-        CanModuleSpec("AMP",   "Audio Amplifier / Chime",        "SW_CAN", "24F", "64F")
+        CanModuleSpec("AMP",   "Audio Amplifier / Chime",        "SW_CAN", "24F", "64F"),
+        CanModuleSpec("SODL",  "Side Obstacle Detection (Blind Spot)", "SW_CAN", "24E", "64E")
     )
 
     // Chrysler CAN (2012 Ram 1500 5.7L Hemi — CAN-C 500k + CAN-IHS 125k)
@@ -222,11 +223,17 @@ object ObdGmEnhancedScanner {
                         return false
                     }
                     sendAt(outs, ins, "ATCAF1", 300L)
-                    sendAt(outs, ins, "ATST 64", 300L) // 400ms wait for slower 33.3 kbps SW-CAN frames
-                    // Brief SW-CAN normal mode lock; if asleep in KOEO, send HV wake-up pulse then return to normal
+                    sendAt(outs, ins, "ATST 7D", 300L) // 500ms wait for slower 33.3 kbps SW-CAN frames
+                    // WO-304: True STN2255 High-Voltage Wake-Up (HVWU): transmit wake frame WHILE in STCSWM 2, then switch to STCSWM 3 + GMLAN TesterPresent
+                    sendAt(outs, ins, "ATCRA", 250L)
                     sendAt(outs, ins, "STCSWM 2", 350L)
-                    Thread.sleep(60)
+                    sendAt(outs, ins, "ATSH 100", 250L)
+                    sendAt(outs, ins, "00", 400L)
+                    Thread.sleep(120)
                     sendAt(outs, ins, "STCSWM 3", 350L)
+                    sendAt(outs, ins, "ATSH 101", 250L)
+                    sendAt(outs, ins, "FE013E", 450L)
+                    Thread.sleep(150)
                     true
                 }
                 "MS_CAN" -> {
@@ -306,19 +313,23 @@ object ObdGmEnhancedScanner {
                 return Pair(true, emptyList())
             }
         }
-        // Try GMLAN A9 81 12 directly for SW-CAN modules
-        if (mod.bus == "SW_CAN") {
-            val rawA9 = sendAt(outs, ins, "A98112", 1100L)
+        // WO-304: GM GMLAN $A9 81 streams DTCs on 0x5xx (rxId - 0x100 for 0x6xx modules) — unlock ATCRA to 0x5xx so frames aren't dropped!
+        val rxInt = mod.rxId.toIntOrNull(16) ?: 0
+        if (rxInt in 0x600..0x6FF) {
+            val gmlanRx = "%03X".format(rxInt - 0x100)
+            sendAt(outs, ins, "ATCRA $gmlanRx", 250L)
+            val rawA9 = sendAt(outs, ins, "A98112", 1200L)
+            sendAt(outs, ins, "ATCRA ${mod.rxId}", 250L)
             if (!isNegativeOrNoResp(rawA9)) {
                 val u = rawA9.uppercase()
                 if (u.contains("81")) return Pair(true, parseGmlanA9Dtcs(rawA9))
                 if (u.contains("7F")) return Pair(true, emptyList())
             }
-            // Final presence check via TesterPresent (3E 00) or ReadVIN/ID (1A 90 / 22 F1 90)
-            val rawId = sendAt(outs, ins, "3E00", 550L)
-            if (!isNegativeOrNoResp(rawId) && (rawId.uppercase().contains("7E") || rawId.uppercase().contains("7F"))) {
-                return Pair(true, emptyList())
-            }
+        }
+        // Final presence check via UDS/GMLAN TesterPresent (3E 00)
+        val rawId = sendAt(outs, ins, "3E00", 550L)
+        if (!isNegativeOrNoResp(rawId) && (rawId.uppercase().contains("7E") || rawId.uppercase().contains("7F"))) {
+            return Pair(true, emptyList())
         }
         return Pair(false, emptyList())
     }
@@ -459,7 +470,7 @@ object ObdGmEnhancedScanner {
         if (hvacObj.length() > 0) report.put("hvac", hvacObj)
 
         val hvacBits = ArrayList<String>()
-        if (hvacObj.has("evap_temp_f")) hvacBits.add("Evap:${hvacObj.getDouble("evap_temp_f")}F")
+        if (hvacObj.has("evap_temp_f")) hvacBits.add("EvapTemp:${hvacObj.getDouble("evap_temp_f")}F")
         if (hvacObj.has("ambient_temp_f")) hvacBits.add("Amb:${hvacObj.getDouble("ambient_temp_f")}F")
         if (hvacObj.has("cabin_temp_f")) hvacBits.add("Cabin:${hvacObj.getDouble("cabin_temp_f")}F")
         if (hvacObj.has("drv_blend_pct")) hvacBits.add("DrvBlend:${hvacObj.getDouble("drv_blend_pct")}%")
@@ -583,11 +594,25 @@ object ObdGmEnhancedScanner {
                             activeBus = mod.bus
                         }
                         targetModule(outs, ins, mod, sendAt)
-                        val r14 = sendAt(outs, ins, "14FFFFFF", 850L)
+                        // WO-304: Enter Extended Session (10 03), try UDS $14 FF FF FF, then fallback to GM GMLAN $04 (reply 44)
+                        sendAt(outs, ins, "1003", 350L)
+                        val r14 = sendAt(outs, ins, "14FFFFFF", 750L)
                         if (!isNegativeOrNoResp(r14) && r14.uppercase().contains("54")) {
                             cleared++
                             trace.add("${mod.id}:54_OK")
+                        } else {
+                            val rGm04 = sendAt(outs, ins, "04", 750L)
+                            if (!isNegativeOrNoResp(rGm04) && rGm04.uppercase().contains("44")) {
+                                cleared++
+                                trace.add("${mod.id}:44_OK")
+                            }
                         }
+                    }
+                    if (!isHemiV8 && switchBus(outs, ins, "SW_CAN", sendAt)) {
+                        sendAt(outs, ins, "ATCRA", 250L)
+                        sendAt(outs, ins, "ATSH 101", 250L)
+                        val rSw04 = sendAt(outs, ins, "04", 900L)
+                        trace.add("SWCAN_04:${rSw04.take(20)}")
                     }
                     // Also clear standard Mode $04 emissions DTCs on HS-CAN
                     restoreHsCanDefault(outs, ins, sendAt)
