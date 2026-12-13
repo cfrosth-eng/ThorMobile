@@ -404,6 +404,7 @@ class FloatingThorService : Service() {
             }
             RavenCenterActivity.flushOfflineQueueInBackground(this@FloatingThorService)
             ThorLocalReflexRouter.flushQueuedQuickNotesInBackground(this@FloatingThorService)
+            ThorHealthCameraActivity.flushAutoAnalyzeQueueInBackground(this@FloatingThorService)
         }
         networkSentinel.onConnectionLost = {
             var sessToHandover = 0

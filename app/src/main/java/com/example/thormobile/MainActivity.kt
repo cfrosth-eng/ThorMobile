@@ -368,6 +368,27 @@ class MainActivity : AppCompatActivity() {
         roadSignalOrbRefs = signalRefs
         orbGrid.addView(buildTwoColRow(reflexCard, signalCard))
 
+        // Row 9: Master Build D (WO-232 + WO-233) Health Cam (Pictures/Thor_Food) + Holistic Health Hub
+        val pendingHealthCnt = ThorHealthCameraActivity.getPendingCount(this)
+        val (healthCamCard, _) = buildClassicOrbTile(
+            label = "Health Cam",
+            iconRes = R.drawable.orb_classic_lime,
+            accentHex = "#22C55E",
+            initialStatus = if (pendingHealthCnt > 0) "$pendingHealthCnt QUEUED" else "CAM",
+        ) {
+            startActivity(Intent(this@MainActivity, ThorHealthCameraActivity::class.java))
+        }
+
+        val (healthHubCard, _) = buildClassicOrbTile(
+            label = "Health Hub",
+            iconRes = R.drawable.orb_classic_coral,
+            accentHex = "#FB7185",
+            initialStatus = "VAULT",
+        ) {
+            openInBrowser("$CLOUD_URL/health-hub?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+        }
+        orbGrid.addView(buildTwoColRow(healthCamCard, healthHubCard))
+
         // WO-265: Live glowing active-task count / VPS reboot indicator on Scheduled Tasks orb
         kotlin.concurrent.thread(start = true, isDaemon = true) {
             try {

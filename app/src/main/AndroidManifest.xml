@@ -147,6 +147,12 @@
             android:screenOrientation="fullSensor"
             android:theme="@style/Theme.AppCompat.NoActionBar" />
 
+        <activity
+            android:name=".ThorHealthCameraActivity"
+            android:exported="false"
+            android:label="Thor Health Cam"
+            android:theme="@style/Theme.AppCompat.NoActionBar" />
+
     </application>
 
 </manifest>
