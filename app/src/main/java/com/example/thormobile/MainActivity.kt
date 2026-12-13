@@ -389,6 +389,93 @@ class MainActivity : AppCompatActivity() {
         }
         orbGrid.addView(buildTwoColRow(healthCamCard, healthHubCard))
 
+        // Row 10: WO-293 Asgardian Security (Norse Shield Room + On-Demand Live Security Scan)
+        val (asgardSecCard, asgardSecRefs) = buildClassicOrbTile(
+            label = "Asgard Security",
+            iconRes = R.drawable.orb_classic_indigo,
+            accentHex = "#EAB308",
+            initialStatus = "SHIELD",
+        ) {
+            openInBrowser("$CLOUD_URL/security?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+        }
+
+        val refreshAsgardBadge: (Boolean) -> Unit = { showToast ->
+            kotlin.concurrent.thread(start = true, isDaemon = true) {
+                try {
+                    val conn = java.net.URL("$CLOUD_URL/api/security-status?key=$SOVEREIGN_TOKEN").openConnection() as java.net.HttpURLConnection
+                    conn.connectTimeout = 5000
+                    conn.readTimeout = 7000
+                    if (conn.responseCode == 200) {
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        val j = org.json.JSONObject(body)
+                        val st = j.optString("shield_status", "INTACT")
+                        val rebootDue = j.optBoolean("reboot_required", false)
+                        val hostObj = j.optJSONObject("host")
+                        val bans = hostObj?.optInt("crowdsec_ban_count", 0) ?: 0
+                        val sealedCnt = hostObj?.optJSONObject("integrity")?.optInt("checked_files", 0) ?: 0
+                        val lynisIdx = hostObj?.optJSONObject("lynis")?.optInt("hardening_index", 0) ?: 0
+                        runOnUiThread {
+                            asgardSecRefs.statusPill.text = when {
+                                st == "ALERT" -> "ALERT!"
+                                bans > 0 -> "$bans BANNED"
+                                rebootDue -> "REBOOT DUE"
+                                else -> "SHIELD OK"
+                            }
+                            val fillHex = when {
+                                st == "ALERT" -> "#450A0A"
+                                bans > 0 -> "#3B2606"
+                                rebootDue -> "#451A03"
+                                else -> "#052E16"
+                            }
+                            val strokeHex = when {
+                                st == "ALERT" -> "#EF4444"
+                                bans > 0 -> "#EAB308"
+                                rebootDue -> "#F97316"
+                                else -> "#22C55E"
+                            }
+                            val txtHex = when {
+                                st == "ALERT" -> "#FECACA"
+                                bans > 0 -> "#FEF08A"
+                                rebootDue -> "#FDBA74"
+                                else -> "#86EFAC"
+                            }
+                            asgardSecRefs.statusPill.setTextColor(Color.parseColor(txtHex))
+                            asgardSecRefs.statusPill.background = GradientDrawable().apply {
+                                setColor(Color.parseColor(fillHex))
+                                cornerRadius = dp(10).toFloat()
+                                setStroke(dp(1), Color.parseColor(strokeHex))
+                            }
+                            if (showToast) {
+                                android.widget.Toast.makeText(
+                                    this@MainActivity,
+                                    "Asgard Shield $st • $sealedCnt files sealed • $bans ban(s) • Lynis $lynisIdx/100",
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    if (showToast) {
+                        runOnUiThread {
+                            android.widget.Toast.makeText(this@MainActivity, "Asgard Security scan offline.", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+        }
+
+        val (secScanCard, _) = buildClassicOrbTile(
+            label = "Security Scan",
+            iconRes = R.drawable.orb_classic_silver,
+            accentHex = "#38BDF8",
+            initialStatus = "SCAN",
+        ) {
+            android.widget.Toast.makeText(this@MainActivity, "Scanning Asgardian perimeter...", android.widget.Toast.LENGTH_SHORT).show()
+            refreshAsgardBadge(true)
+        }
+        orbGrid.addView(buildTwoColRow(asgardSecCard, secScanCard))
+        refreshAsgardBadge(false)
+
         // WO-265: Live glowing active-task count / VPS reboot indicator on Scheduled Tasks orb
         kotlin.concurrent.thread(start = true, isDaemon = true) {
             try {
