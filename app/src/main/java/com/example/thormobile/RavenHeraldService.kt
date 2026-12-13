@@ -61,6 +61,7 @@ class RavenHeraldService : Service() {
             try { startForeground(RAVEN_NOTIFICATION_ID, notif) } catch (_: Exception) {}
         }
         VikingPopupOverlayManager.start(this, SERVER_URL)
+        ObdLinkAutoWatchdog.startAutonomousWatchdog(SERVER_URL)
         val ns = NetworkSentinel(this)
         ns.onConnectionRestored = {
             RavenCenterActivity.flushOfflineQueueInBackground(this@RavenHeraldService)
@@ -81,6 +82,7 @@ class RavenHeraldService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         VikingPopupOverlayManager.start(this, SERVER_URL)
+        ObdLinkAutoWatchdog.startAutonomousWatchdog(SERVER_URL)
         return START_STICKY
     }
 

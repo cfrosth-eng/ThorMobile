@@ -71,6 +71,8 @@ class RavenCenterActivity : AppCompatActivity() {
         const val EXTRA_SHARED_URI = "shared_uri"
         const val EXTRA_SHARED_URIS = "shared_uris"
         const val EXTRA_SHARED_MIME = "shared_mime"
+        const val EXTRA_REPLY_SUBJECT = "reply_subject"
+        const val EXTRA_AUTO_PICK_ATTACHMENT = "auto_pick_attachment"
 
         private const val CLOUD_URL = "https://api.thegodofthunder.com"
         private const val SOVEREIGN_TOKEN = "9d943a8005992357c7d6ca29278e803b80521c4d0d703e1ad74fb141ac050d19"
@@ -1099,8 +1101,16 @@ class RavenCenterActivity : AppCompatActivity() {
         val sharedUriStr = srcIntent.getStringExtra(EXTRA_SHARED_URI) ?: ""
         val sharedUris = srcIntent.getStringArrayListExtra(EXTRA_SHARED_URIS) ?: arrayListOf()
         val sharedMime = srcIntent.getStringExtra(EXTRA_SHARED_MIME) ?: ""
-        if (forceCompose || sharedTxt.isNotEmpty() || sharedUriStr.isNotEmpty() || sharedUris.isNotEmpty()) {
+        val replySubj = srcIntent.getStringExtra(EXTRA_REPLY_SUBJECT) ?: ""
+        val autoPickAtt = srcIntent.getBooleanExtra(EXTRA_AUTO_PICK_ATTACHMENT, false)
+        if (forceCompose || sharedTxt.isNotEmpty() || sharedUriStr.isNotEmpty() || sharedUris.isNotEmpty() || replySubj.isNotEmpty() || autoPickAtt) {
             toggleComposeDrawer(forceOpen = true)
+            if (replySubj.isNotBlank()) composeSubjectInput.setText(replySubj)
+            if (autoPickAtt) {
+                composeDrawer.postDelayed({
+                    try { pickAttachmentsLauncher.launch(arrayOf("*/*")) } catch (_: Exception) {}
+                }, 220L)
+            }
             if (sharedTxt.isNotEmpty()) {
                 composeBodyInput.setText(sharedTxt)
             }

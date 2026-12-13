@@ -619,6 +619,9 @@ object VikingPopupOverlayManager {
 
     @Volatile private var fastPollUntilEpochMs: Long = 0L
     @Volatile private var lastHandledResumeId: String = ""
+    @Volatile private var activeRebootCountdownId: String = ""
+    @Volatile private var cancelledRebootIds: String = ""
+    @Volatile private var rebootTickerRunnable: Runnable? = null
 
     fun enableFastReplyWatchPoll(context: Context, serverBaseUrl: String, durationMs: Long = 35_000L) {
         fastPollUntilEpochMs = System.currentTimeMillis() + durationMs
@@ -1201,8 +1204,9 @@ object VikingPopupOverlayManager {
                 val screenInteractive = try { pm?.isInteractive ?: true } catch (_: Exception) { true }
                 // WO-227 FinOps: 2.5s fast-poll on active replies, 20s screen-on awake, 90s screen-off awake
                 val sleepMs = when {
+                    activeRebootCountdownId.isNotEmpty() -> 2000L
                     System.currentTimeMillis() < fastPollUntilEpochMs -> 2500L
-                    screenInteractive -> 20000L
+                    screenInteractive -> 8000L
                     else -> 90000L
                 }
                 Thread.sleep(sleepMs)
@@ -1220,6 +1224,59 @@ object VikingPopupOverlayManager {
         try {
             val root = JSONObject(rawJson)
             val vault = root.optJSONObject("vault") ?: return
+            val rebootObj = vault.optJSONObject("asgard_reboot_countdown")
+            if (rebootObj != null) {
+                val rbStatus = rebootObj.optString("status", "idle")
+                val rbId = rebootObj.optString("reboot_id", "")
+                val execUnix = rebootObj.optDouble("execute_at_unix", 0.0)
+                val nowSec = System.currentTimeMillis() / 1000.0
+                if (rbStatus == "countdown" && rbId.isNotBlank() && execUnix > nowSec && !cancelledRebootIds.contains(rbId)) {
+                    val isDry = rebootObj.optBoolean("dry_run", false)
+                    val rsn = rebootObj.optString("reason", "Ubuntu kernel security update")
+                    val totalS = rebootObj.optInt("countdown_sec", 30).coerceAtLeast(10)
+                    if (activeRebootCountdownId != rbId) {
+                        activeRebootCountdownId = rbId
+                        mainHandler.post {
+                            rebootTickerRunnable?.let { mainHandler.removeCallbacks(it) }
+                            val ticker = object : Runnable {
+                                override fun run() {
+                                    if (activeRebootCountdownId != rbId) return
+                                    val rem = ((execUnix - (System.currentTimeMillis() / 1000.0)) + 0.999).toInt().coerceAtLeast(0)
+                                    val pct = ((rem.toFloat() / totalS.toFloat()) * 100f).toInt().coerceIn(0, 100)
+                                    showOrUpdateVikingShield(
+                                        cleanBase = cleanBase,
+                                        eventKey = "REBOOT_$rbId",
+                                        headerText = if (isDry) "ASGARD DRY-RUN TEST • REBOOT GUARD" else "ASGARDIAN SOVEREIGN VPS REBOOT",
+                                        mainTitle = if (isDry) "Dry-Run Countdown: ${rem}s" else "Rebooting VPS in ${rem}s",
+                                        subText = "$rsn • Tap CANCEL REBOOT below to abort immediately.",
+                                        progressPct = pct,
+                                        mode = "REBOOT_COUNTDOWN"
+                                    )
+                                    if (rem > 0) {
+                                        mainHandler.postDelayed(this, 500L)
+                                    } else {
+                                        activeRebootCountdownId = ""
+                                        hideVikingShield()
+                                    }
+                                }
+                            }
+                            rebootTickerRunnable = ticker
+                            mainHandler.post(ticker)
+                        }
+                    }
+                    return
+                } else if (activeRebootCountdownId.isNotEmpty()) {
+                    val prevRid = activeRebootCountdownId
+                    activeRebootCountdownId = ""
+                    mainHandler.post {
+                        rebootTickerRunnable?.let { mainHandler.removeCallbacks(it) }
+                        rebootTickerRunnable = null
+                        if (currentEventKey == "REBOOT_$prevRid") {
+                            hideVikingShield()
+                        }
+                    }
+                }
+            }
             val pendingResume = vault.optJSONObject("pending_voice_resume")
             if (pendingResume != null) {
                 val resId = pendingResume.optString("resume_id", "")
@@ -1598,6 +1655,37 @@ object VikingPopupOverlayManager {
                 declineBtn?.visibility = View.GONE
                 undoBtn?.visibility = View.GONE
             }
+            "REBOOT_COUNTDOWN" -> {
+                ravenReplyBar?.visibility = View.GONE
+                ravenQuickBar?.visibility = View.GONE
+                undoBtn?.visibility = View.GONE
+                approveBtn?.visibility = View.GONE
+                pctLabelView?.text = "ASGARDIAN MAINTENANCE GUARD • ${progressPct.coerceIn(0, 100)}%"
+                pctLabelView?.setTextColor(Color.parseColor("#FBBF24"))
+                progressBar?.visibility = View.VISIBLE
+                declineBtn?.text = "CANCEL REBOOT"
+                declineBtn?.setTextColor(Color.WHITE)
+                declineBtn?.background = makePillDrawable("#DC2626", "#FCA5A5", 2, 99, ctx)
+                declineBtn?.visibility = View.VISIBLE
+                declineBtn?.setOnClickListener {
+                    val ridCancel = currentEventKey.removePrefix("REBOOT_")
+                    cancelledRebootIds = "$cancelledRebootIds,$ridCancel"
+                    activeRebootCountdownId = ""
+                    rebootTickerRunnable?.let { mainHandler.removeCallbacks(it) }
+                    rebootTickerRunnable = null
+                    hideVikingShield()
+                    Toast.makeText(ctx, "VPS Reboot Cancelled from Note 20 Ultra!", Toast.LENGTH_LONG).show()
+                    thread(start = true, isDaemon = true) {
+                        try {
+                            val reqC = Request.Builder()
+                                .url("$cleanBase/api/pre-approval?action=cancel_reboot&reboot_id=$ridCancel&source=Samsung+Note+20+Ultra&t=${System.currentTimeMillis()}")
+                                .get()
+                                .build()
+                            http.newCall(reqC).execute().close()
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
             "APPLIED_UNDO_BAR" -> {
                 ravenReplyBar?.visibility = View.GONE
                 ravenQuickBar?.visibility = View.GONE
@@ -1922,9 +2010,20 @@ object VikingPopupOverlayManager {
                 ctx.startActivity(chooser)
             } catch (_: Exception) {}
         })
-        ravenQuickBar?.addView(makeQuickBtn("\uD83D\uDD0A Replay", "#1E1B4B", "#A78BFA", "#DDD6FE") {
-            if (lastRavenMessage.isNotBlank()) {
-                RavenCenterActivity.requestCloudVoiceReplay(ctx, lastRavenMessage, null)
+        // WO-302: Replaced duplicate Replay button with real Pin action (single Replay remains in tactical row)
+        ravenQuickBar?.addView(makeQuickBtn("\uD83D\uDCCC Pin", "#261B07", "#F5B942", "#FDE047") {
+            val pinKey = lastRavenKey.trim()
+            if (pinKey.isNotEmpty()) {
+                thread(start = true, isDaemon = true) {
+                    try {
+                        ThorDatabase.getDatabase(ctx.applicationContext).ravenMessageDao().setPinned(pinKey, true)
+                        mainHandler.post {
+                            Toast.makeText(ctx, "\uD83D\uDCCC Pinned Raven Dispatch to Inbox.", Toast.LENGTH_SHORT).show()
+                        }
+                    } catch (_: Exception) {}
+                }
+            } else {
+                Toast.makeText(ctx, "Opened in Inbox to pin.", Toast.LENGTH_SHORT).show()
             }
         }.apply {
             (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = 0
@@ -1945,6 +2044,37 @@ object VikingPopupOverlayManager {
                 bottomMargin = dp(ctx, 8)
             }
         }
+
+        // WO-302: Direct Attachment Trigger (+) on Raven Card Arrival (carries Re: subject + draft text to multi-file/photo picker)
+        val ravenReplyAttachBtn = Button(ctx).apply {
+            text = "\uD83D\uDCCE"
+            isAllCaps = false
+            setTextColor(Color.parseColor("#7DD3FC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setPadding(0, 0, 0, 0)
+            background = makePillDrawable("#0B2545", "#38BDF8", 1, 99, ctx)
+            layoutParams = LinearLayout.LayoutParams(dp(ctx, 38), dp(ctx, 38)).apply {
+                marginEnd = dp(ctx, 6)
+            }
+            setOnClickListener {
+                stopRavenCardMic()
+                val draftTxt = ravenReplyInput?.text?.toString()?.trim() ?: ""
+                val subj = RavenCenterActivity.formatReplySubject(lastRavenTitle.ifBlank { "Raven Message" })
+                hideVikingShield()
+                try {
+                    ctx.startActivity(Intent(ctx, RavenCenterActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        putExtra(RavenCenterActivity.EXTRA_OPEN_COMPOSE, true)
+                        putExtra(RavenCenterActivity.EXTRA_REPLY_SUBJECT, subj)
+                        if (draftTxt.isNotEmpty()) putExtra(RavenCenterActivity.EXTRA_SHARED_TEXT, draftTxt)
+                        putExtra(RavenCenterActivity.EXTRA_AUTO_PICK_ATTACHMENT, true)
+                    })
+                } catch (_: Exception) {
+                    Toast.makeText(ctx, "Open Raven Inbox to attach files.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        ravenReplyBar?.addView(ravenReplyAttachBtn)
 
         ravenReplyMicBtn = Button(ctx).apply {
             text = "🎤"

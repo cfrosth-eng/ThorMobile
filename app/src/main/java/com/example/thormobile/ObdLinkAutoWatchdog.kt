@@ -343,9 +343,11 @@ object ObdLinkAutoWatchdog {
                 var lastValidFrame = ""
 
                 try {
-                    if (cloudWatchdogMode == "off") {
-                        // WO-227 FinOps: 0 Cloud Run pings when OBD Watchdog is OFF
-                        Thread.sleep(120_000L)
+                    // WO-301: Always sync cloud mode/commands before BT loop (flat-rate VPS = $0.00)
+                    // Fixes stuck-OFF dead loop and lets Boss's LIVE STREAM / Clear DTCs wake phone immediately.
+                    syncCloudWatchdogStatus(serverBaseUrl)
+                    if (cloudWatchdogMode == "off" && pendingServerCmd.isEmpty()) {
+                        Thread.sleep(15_000L)
                         continue
                     }
 
@@ -359,8 +361,13 @@ object ObdLinkAutoWatchdog {
                         if (adapter.isDiscovering) {
                             try { adapter.cancelDiscovery() } catch (_: Exception) {}
                         }
-                        socket = obdDevice.createRfcommSocketToServiceRecord(SPP_UUID)
-                        socket.connect()
+                        socket = try {
+                            obdDevice.createRfcommSocketToServiceRecord(SPP_UUID).also { it.connect() }
+                        } catch (primaryErr: Exception) {
+                            Log.w(TAG, "Primary RFCOMM connect failed (${primaryErr.message}); retrying insecure RFCOMM...")
+                            try { socket?.close() } catch (_: Exception) {}
+                            obdDevice.createInsecureRfcommSocketToServiceRecord(SPP_UUID).also { it.connect() }
+                        }
                         reportedFaultsThisDrive.clear()
                         val ins = socket.inputStream
                         val outs = socket.outputStream
@@ -409,7 +416,7 @@ object ObdLinkAutoWatchdog {
                         var lastConnectedCloudSyncMs = 0L
                         while (running && socket.isConnected && cloudWatchdogMode != "off") {
                             val nowSyncMs = System.currentTimeMillis()
-                            if (nowSyncMs - lastConnectedCloudSyncMs >= 30_000L) {
+                            if (nowSyncMs - lastConnectedCloudSyncMs >= 4_000L) {
                                 lastConnectedCloudSyncMs = nowSyncMs
                                 syncCloudWatchdogStatus(serverBaseUrl)
                             }
@@ -518,13 +525,14 @@ object ObdLinkAutoWatchdog {
 
                             if (pendingServerCmd == "CLEAR_DTCS") {
                                 pendingServerCmd = ""
-                                Log.i(TAG, "Executing Mode 04 Clear DTCs & Reset CEL on vehicle ECU...")
-                                val m04Resp = sendAtCommand(outs, ins, "04", 2500L)
-                                Thread.sleep(500)
+                                Log.i(TAG, "WO-301: Executing Mode 04 Clear DTCs & Reset CEL on vehicle ECU...")
+                                val m04Resp = sendAtCommand(outs, ins, "04", 2500L).replace("\r", " ").replace("\n", " ").trim()
+                                Thread.sleep(600)
                                 executeFullDtcAndMode06Scan(
                                     serverBaseUrl, outs, ins, detectedVin, isHemiV8, frame,
                                     "Mode 04 Clear Executed ($m04Resp)"
                                 )
+                                ackServerCmd(serverBaseUrl, "Mode $04 Clear Executed ($m04Resp) + Post-Clear Verification Complete")
                             } else if (pendingServerCmd == "FULL_SCAN") {
                                 pendingServerCmd = ""
                                 Log.i(TAG, "Executing Boss On-Demand Full Mode 03/07/0A/06 Diagnostic Scan...")
@@ -532,6 +540,7 @@ object ObdLinkAutoWatchdog {
                                     serverBaseUrl, outs, ins, detectedVin, isHemiV8, frame,
                                     "On-Demand Full Scan"
                                 )
+                                ackServerCmd(serverBaseUrl, "On-Demand Full Mode 03/07/0A/06 Scan Complete")
                             } else if (pendingServerCmd == "ROAD_TEST_30S") {
                                 pendingServerCmd = ""
                                 execute30SecRoadTestFlightRecorder(
@@ -603,7 +612,7 @@ object ObdLinkAutoWatchdog {
                                     serverBaseUrl, outs, ins, detectedVin, isHemiV8, frame,
                                     "WO-197 Pre-Flight Scan (Post-Start Running)"
                                 )
-                            } else if (cloudWatchdogMode == "live" || (rpm > 0.0 && cycle % 4 == 0) || samplesCollected <= 2) {
+                            } else if (cloudWatchdogMode == "live" || (rpm > 0.0 && cycle % 2 == 0) || (rpm <= 0.0 && cycle % 2 == 0) || samplesCollected <= 2) {
                                 reportToThor(
                                     serverBaseUrl,
                                     detectedVin,
@@ -728,7 +737,7 @@ object ObdLinkAutoWatchdog {
                             }
 
                             cycle++
-                            Thread.sleep(if (cloudWatchdogMode == "live") 500L else if (rpm > 0.0) 1200L else 12000L)
+                            Thread.sleep(if (cloudWatchdogMode == "live" || pendingServerCmd.isNotEmpty()) 500L else if (rpm > 0.0) 1200L else 3000L)
                         }
                     }
                 } catch (e: Exception) {
@@ -738,7 +747,7 @@ object ObdLinkAutoWatchdog {
                 }
 
                 // WO-227 FinOps: 0 Cloud Run pings when parked/BT disconnected (local Bluetooth check only = $0.00)
-                val idleSleepMs = if (cloudWatchdogMode == "live") 15_000L else 60_000L
+                val idleSleepMs = if (cloudWatchdogMode == "live" || pendingServerCmd.isNotEmpty()) 5_000L else 15_000L
                 Thread.sleep(idleSleepMs)
             }
         }
@@ -1011,7 +1020,9 @@ object ObdLinkAutoWatchdog {
                 parseServerStateJson(bodyTxt)
                 Log.i(TAG, "OBD Cloud Telemetry -> HTTP ${resp.code} ($faultTrigger)")
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "OBD Cloud Telemetry upload error ($faultTrigger): ${e.message}")
+        }
     }
 
     @SuppressLint("MissingPermission")
