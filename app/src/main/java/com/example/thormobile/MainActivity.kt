@@ -355,6 +355,51 @@ class MainActivity : AppCompatActivity() {
         }
         orbGrid.addView(buildTwoColRow(tasksCard, thoughtsCard))
 
+        // Row 7B (WO-299): Featured Full-Width Daily Viking TV News Show ("Thor 360s TV News")
+        val (tvNewsCard, tvNewsRefs) = buildClassicOrbTile(
+            label = "Thor 360s TV News",
+            iconRes = R.drawable.orb_classic_bronze,
+            accentHex = "#F59E0B",
+            initialStatus = "ON AIR",
+        ) {
+            openInBrowser("$CLOUD_URL/digest?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+        }
+        val tvNewsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = dp(10)
+            }
+            addView(tvNewsCard)
+        }
+        orbGrid.addView(tvNewsRow)
+
+        // Live badge refresh for Thor 360s TV News broadcast status
+        kotlin.concurrent.thread(start = true, isDaemon = true) {
+            try {
+                val conn = java.net.URL("$CLOUD_URL/api/morning-digest?key=$SOVEREIGN_TOKEN").openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 5000
+                conn.readTimeout = 6000
+                if (conn.responseCode == 200) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val j = org.json.JSONObject(body)
+                    val audioReady = j.optBoolean("audio_ready", false)
+                    val ed = j.optJSONObject("latest_edition")
+                    val clipCnt = ed?.optJSONArray("video_clips")?.length() ?: 0
+                    runOnUiThread {
+                        tvNewsRefs.statusPill.text = when {
+                            audioReady && clipCnt > 0 -> "ON AIR · ${clipCnt}V"
+                            audioReady -> "ON AIR 360s"
+                            ed != null -> "READY 360s"
+                            else -> "TV STUDIO"
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
         // --- SECTION 4: SECURITY & REALMS (System & Web Rooms) ---
         orbGrid.addView(buildNorseSectionDivider("ᛉ   SECURITY & REALMS   ᛉ"))
 
