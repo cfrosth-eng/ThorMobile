@@ -58,7 +58,8 @@ object ObdLinkAutoWatchdog {
             if (
                 pCmd == "CLEAR_DTCS" || pCmd == "FULL_SCAN" || pCmd == "ROAD_TEST_30S" ||
                 pCmd == "ALL_MODULES_SCAN" || pCmd == "HVAC_SWCAN_SCAN" || pCmd == "DISCOVER_DIDS" ||
-                pCmd == "CLEAR_ALL_MODULES" || pCmd.startsWith("ACTIVE_TEST:")
+                pCmd == "CLEAR_ALL_MODULES" || pCmd == "FREEZE_FRAME_SCAN" || pCmd == "READINESS_SCAN" ||
+                pCmd == "PING_WATCHDOG" || pCmd.startsWith("ACTIVE_TEST:")
             ) {
                 pendingServerCmd = pCmd
             }
@@ -93,6 +94,98 @@ object ObdLinkAutoWatchdog {
         } catch (_: Exception) {}
     }
 
+    private fun decodeMode02Dtc(raw: String): String {
+        val bytes = extractDataBytes(raw, "4202")
+        if (bytes.size < 2) return ""
+        val b1 = bytes[0]
+        val b2 = bytes[1]
+        if (b1 == 0 && b2 == 0) return ""
+        val sysChar = when ((b1 shr 6) and 0x03) {
+            0 -> 'P'
+            1 -> 'C'
+            2 -> 'B'
+            else -> 'U'
+        }
+        val d1 = ((b1 shr 4) and 0x03).toString(16).uppercase()
+        val d2 = (b1 and 0x0F).toString(16).uppercase()
+        val d3 = ((b2 shr 4) and 0x0F).toString(16).uppercase()
+        val d4 = (b2 and 0x0F).toString(16).uppercase()
+        val code = "$sysChar$d1$d2$d3$d4"
+        return if (code == "P0000") "" else code
+    }
+
+    private fun readMode02FreezeFrame(outs: OutputStream, ins: InputStream): JSONObject {
+        val ff = JSONObject()
+        try {
+            val dtc02 = decodeMode02Dtc(sendAtCommand(outs, ins, "020200", 1200L))
+            if (dtc02.isNotEmpty()) ff.put("dtc", dtc02)
+            val rLoad = extractDataBytes(sendAtCommand(outs, ins, "020400", 900L), "4204")
+            if (rLoad.isNotEmpty()) ff.put("load_pct", round((rLoad[0] * 100.0 / 255.0) * 10.0) / 10.0)
+            val rCool = extractDataBytes(sendAtCommand(outs, ins, "020500", 900L), "4205")
+            if (rCool.isNotEmpty()) ff.put("coolant_f", round((((rCool[0] - 40) * 9.0 / 5.0) + 32.0) * 10.0) / 10.0)
+            val rSt1 = extractDataBytes(sendAtCommand(outs, ins, "020600", 850L), "4206")
+            if (rSt1.isNotEmpty()) ff.put("stft_b1", round(((rSt1[0] - 128) * 100.0 / 128.0) * 10.0) / 10.0)
+            val rLt1 = extractDataBytes(sendAtCommand(outs, ins, "020700", 850L), "4207")
+            if (rLt1.isNotEmpty()) ff.put("ltft_b1", round(((rLt1[0] - 128) * 100.0 / 128.0) * 10.0) / 10.0)
+            val rSt2 = extractDataBytes(sendAtCommand(outs, ins, "020800", 850L), "4208")
+            if (rSt2.isNotEmpty()) ff.put("stft_b2", round(((rSt2[0] - 128) * 100.0 / 128.0) * 10.0) / 10.0)
+            val rLt2 = extractDataBytes(sendAtCommand(outs, ins, "020900", 850L), "4209")
+            if (rLt2.isNotEmpty()) ff.put("ltft_b2", round(((rLt2[0] - 128) * 100.0 / 128.0) * 10.0) / 10.0)
+            val rMap = extractDataBytes(sendAtCommand(outs, ins, "020B00", 850L), "420B")
+            if (rMap.isNotEmpty()) ff.put("map_kpa", rMap[0])
+            val rRpm = extractDataBytes(sendAtCommand(outs, ins, "020C00", 900L), "420C")
+            if (rRpm.size >= 2) ff.put("rpm", ((rRpm[0] * 256 + rRpm[1]) / 4))
+            val rSpd = extractDataBytes(sendAtCommand(outs, ins, "020D00", 850L), "420D")
+            if (rSpd.isNotEmpty()) ff.put("speed_mph", (rSpd[0] * 0.621371).toInt())
+            val rMaf = extractDataBytes(sendAtCommand(outs, ins, "021000", 850L), "4210")
+            if (rMaf.size >= 2) ff.put("maf_gps", round(((rMaf[0] * 256 + rMaf[1]) / 100.0) * 100.0) / 100.0)
+            val rTps = extractDataBytes(sendAtCommand(outs, ins, "021100", 850L), "4211")
+            if (rTps.isNotEmpty()) ff.put("tps_pct", round((rTps[0] * 100.0 / 255.0) * 10.0) / 10.0)
+        } catch (_: Exception) {}
+        return ff
+    }
+
+    private fun readImReadinessAndCounters(outs: OutputStream, ins: InputStream): JSONObject {
+        val im = JSONObject()
+        try {
+            val b = extractDataBytes(sendAtCommand(outs, ins, "0101", 1100L), "4101")
+            if (b.size >= 4) {
+                val milOn = (b[0] and 0x80) != 0
+                val dtcCnt = b[0] and 0x7F
+                val b1 = b[1]
+                val b2 = b[2]
+                val b3 = b[3]
+                im.put("mil_on", milOn)
+                im.put("dtc_count", dtcCnt)
+                val mons = JSONObject()
+                fun monState(availBit: Int, incBit: Int, availByte: Int, incByte: Int): String {
+                    val avail = (availByte and (1 shl availBit)) != 0
+                    if (!avail) return "N/A"
+                    val inc = (incByte and (1 shl incBit)) != 0
+                    return if (inc) "INCOMPLETE" else "READY"
+                }
+                mons.put("Misfire", monState(0, 4, b1, b1))
+                mons.put("Fuel System", monState(1, 5, b1, b1))
+                mons.put("Components", monState(2, 6, b1, b1))
+                mons.put("Catalyst", monState(0, 0, b2, b3))
+                mons.put("Heated Catalyst", monState(1, 1, b2, b3))
+                mons.put("EVAP System", monState(2, 2, b2, b3))
+                mons.put("Secondary Air", monState(3, 3, b2, b3))
+                mons.put("O2 Sensor", monState(5, 5, b2, b3))
+                mons.put("O2 Heater", monState(6, 6, b2, b3))
+                mons.put("EGR / VVT", monState(7, 7, b2, b3))
+                im.put("monitors", mons)
+            }
+            val b21 = extractDataBytes(sendAtCommand(outs, ins, "0121", 850L), "4121")
+            if (b21.size >= 2) im.put("miles_with_mil", ((b21[0] * 256 + b21[1]) * 0.621371).toInt())
+            val b30 = extractDataBytes(sendAtCommand(outs, ins, "0130", 850L), "4130")
+            if (b30.isNotEmpty()) im.put("warmups_since_clear", b30[0])
+            val b31 = extractDataBytes(sendAtCommand(outs, ins, "0131", 850L), "4131")
+            if (b31.size >= 2) im.put("miles_since_clear", ((b31[0] * 256 + b31[1]) * 0.621371).toInt())
+        } catch (_: Exception) {}
+        return im
+    }
+
     private fun executeFullDtcAndMode06Scan(
         serverBaseUrl: String,
         outs: OutputStream,
@@ -108,23 +201,35 @@ object ObdLinkAutoWatchdog {
         val dtcBundle = formatDtcBundle(m03, m07, m0A)
 
         val activeMisfires = ArrayList<String>()
+        val misfireMap = JSONObject()
         val maxCyl = if (isHemiV8) 8 else 6
         for (cyl in 1..maxCyl) {
             val midHex = "A" + (cyl + 1)
             val m06Raw = sendAtCommand(outs, ins, "06$midHex", 1400L)
             val cnt = extractMode06MisfireCount(m06Raw, midHex)
+            misfireMap.put("Cyl$cyl", cnt)
             if (cnt > 0) {
                 activeMisfires.add("Cyl$cyl:$cnt")
             }
         }
+        val ffObj = readMode02FreezeFrame(outs, ins)
+        val imObj = readImReadinessAndCounters(outs, ins)
+        val bundleJson = JSONObject()
+            .put("scan_type", "FULL_SCAN_BUNDLE")
+            .put("freeze_frame_m02", ffObj)
+            .put("im_readiness", imObj)
+            .put("misfires", misfireMap)
+
         val misfireTag = if (activeMisfires.isEmpty()) "Mode06 Misfires: 0" else "Mode06 Active Misfires: ${activeMisfires.joinToString(",")}"
-        val fullSummary = "DTC $reasonPrefix — $dtcBundle | $misfireTag"
+        val ffTag = if (ffObj.optString("dtc", "").isNotEmpty()) " | FreezeFrame($02): ${ffObj.optString("dtc")}" else ""
+        val fullSummary = "DTC $reasonPrefix — $dtcBundle | $misfireTag$ffTag"
         reportToThor(
             serverBaseUrl,
             detectedVin,
             fullSummary,
             currentFrame.ifEmpty { "KOEO Diagnostic Mode | $dtcBundle" },
-            saveToDb = true
+            saveToDb = true,
+            moduleReportJson = bundleJson.toString()
         )
         ackServerCmd(serverBaseUrl, fullSummary)
         return fullSummary
@@ -329,6 +434,8 @@ object ObdLinkAutoWatchdog {
         running = true
         Log.i(TAG, "Starting Bulletproof OBDLink MX+ Master Diagnostic Watchdog (V19.0)...")
         thread(start = true, isDaemon = true, name = "ObdLinkEdgeMicroAgent") {
+            var lastBtStatusReportMs = 0L
+            var lastBtStatusText = ""
             while (running) {
                 var socket: BluetoothSocket? = null
                 var detectedVin = "1G11Z5SA_IMPALA_36L"
@@ -355,6 +462,34 @@ object ObdLinkAutoWatchdog {
                     val obdDevice = adapter?.bondedDevices?.firstOrNull {
                         val n = (it.name ?: "").uppercase()
                         n.contains("OBDLINK") || n.contains("MX+") || n.contains("OBD")
+                    }
+
+                    if (pendingServerCmd == "PING_WATCHDOG") {
+                        pendingServerCmd = ""
+                        val btTxt = if (adapter?.isEnabled == true) "ON" else "OFF"
+                        val devTxt = obdDevice?.name ?: "NOT_PAIRED"
+                        reportToThor(
+                            serverBaseUrl, "PHONE_OBD_WATCHDOG_PING", "On-Demand Phone Watchdog Status Ping",
+                            "PhoneWatchdog: ACTIVE | Bluetooth: $btTxt | Adapter: $devTxt | Mode: ${cloudWatchdogMode.uppercase()}",
+                            saveToDb = false
+                        )
+                        ackServerCmd(serverBaseUrl, "Watchdog Ping: BT=$btTxt | Adapter=$devTxt")
+                    }
+                    val nowBtMs = System.currentTimeMillis()
+                    if (adapter == null || !adapter.isEnabled) {
+                        val stTxt = "BT_OFF — Turn Bluetooth ON on Note 20 Ultra to link OBDLink MX+ 19148"
+                        if (stTxt != lastBtStatusText || (nowBtMs - lastBtStatusReportMs) >= 45_000L) {
+                            lastBtStatusText = stTxt
+                            lastBtStatusReportMs = nowBtMs
+                            reportToThor(serverBaseUrl, "PHONE_OBD_WATCHDOG_PING", "Phone Watchdog Status Ping", stTxt, saveToDb = false)
+                        }
+                    } else if (obdDevice == null) {
+                        val stTxt = "BT_ON — OBDLink MX+ not paired in Android Bluetooth settings"
+                        if (stTxt != lastBtStatusText || (nowBtMs - lastBtStatusReportMs) >= 60_000L) {
+                            lastBtStatusText = stTxt
+                            lastBtStatusReportMs = nowBtMs
+                            reportToThor(serverBaseUrl, "PHONE_OBD_WATCHDOG_PING", "Phone Watchdog Status Ping", stTxt, saveToDb = false)
+                        }
                     }
 
                     if (obdDevice != null && adapter.isEnabled) {
@@ -408,6 +543,11 @@ object ObdLinkAutoWatchdog {
                         var prevCruiseTps = -1.0
                         var loadPct = 0.0
                         var tpsPct = 0.0
+                        var tps2Pct: Double? = null
+                        var app1Pct: Double? = null
+                        var app2Pct: Double? = null
+                        var cmdThrPct: Double? = null
+                        var thrCorrStreak = 0
                         var pcmVolts = 14.2
                         var oilTempF = 195.0
                         var timingAdv = 12.0
@@ -483,6 +623,10 @@ object ObdLinkAutoWatchdog {
                                     if (parsedMaf > 0.2) lastGoodMafGps = parsedMaf
                                 }
                                 tpsPct = decodePctByte(sendAtCommand(outs, ins, "0111", 900L), "4111")
+                                decodeSingleByteOrNull(sendAtCommand(outs, ins, "0147", 700L), "4147")?.let { tps2Pct = round((it * 100.0 / 255.0) * 10.0) / 10.0 }
+                                decodeSingleByteOrNull(sendAtCommand(outs, ins, "0149", 700L), "4149")?.let { app1Pct = round((it * 100.0 / 255.0) * 10.0) / 10.0 }
+                                decodeSingleByteOrNull(sendAtCommand(outs, ins, "014A", 700L), "414A")?.let { app2Pct = round((it * 100.0 / 255.0) * 10.0) / 10.0 }
+                                decodeSingleByteOrNull(sendAtCommand(outs, ins, "014C", 700L), "414C")?.let { cmdThrPct = round((it * 100.0 / 255.0) * 10.0) / 10.0 }
                                 val vMod = decodeControlModuleVolts(sendAtCommand(outs, ins, "0142", 900L))
                                 if (vMod > 5.0) pcmVolts = vMod
                                 timingAdv = decodeTimingAdvance(sendAtCommand(outs, ins, "010E", 900L))
@@ -515,8 +659,28 @@ object ObdLinkAutoWatchdog {
                                 (if (transTempF != null) " | Trans: ${transTempF!!.toInt()}F" else "") +
                                 (if (tccSlipRpm != null) " | TCCSlip: ${tccSlipRpm}RPM" else "") +
                                 (if (camErrDeg != null) " | CamErr: ${camErrDeg}deg" else "") +
-                                (if (knockRetardDeg != null) " | KR: ${knockRetardDeg}deg" else "")
+                                (if (knockRetardDeg != null) " | KR: ${knockRetardDeg}deg" else "") +
+                                (if (tps2Pct != null) " | TPS2: ${tps2Pct}%" else "") +
+                                (if (app1Pct != null) " | APP1: ${app1Pct}%" else "") +
+                                (if (app2Pct != null) " | APP2: ${app2Pct}%" else "") +
+                                (if (cmdThrPct != null) " | CmdThr: ${cmdThrPct}%" else "")
                             lastValidFrame = frame
+
+                            // WO-303 Pre-Code Throttle / Pedal Correlation Watchdog (catches GM P2135/P2138/P2101 before limp mode!)
+                            val appMismatch = (app1Pct != null && app2Pct != null && app1Pct!! > 12.0 && abs(app1Pct!! - (app2Pct!! * 2.0)) >= 9.0)
+                            val thrMismatch = (cmdThrPct != null && rpm >= 500.0 && abs(tpsPct - cmdThrPct!!) >= 22.0)
+                            if (appMismatch || thrMismatch) {
+                                thrCorrStreak++
+                                if (thrCorrStreak >= 3 && reportedFaultsThisDrive.add("PRE_CODE_THROTTLE_CORR")) {
+                                    reportToThor(
+                                        serverBaseUrl, detectedVin,
+                                        "Pre-Code Early Warning: Throttle/APP Sensor Correlation Drift (TPS1:${tpsPct}% TPS2:${tps2Pct}% CmdThr:${cmdThrPct}% APP1:${app1Pct}% APP2:${app2Pct}%)",
+                                        frame, saveToDb = true
+                                    )
+                                }
+                            } else {
+                                thrCorrStreak = 0
+                            }
 
                             synchronized(ringBuffer) {
                                 if (ringBuffer.size >= 300) ringBuffer.removeFirst()
@@ -525,14 +689,34 @@ object ObdLinkAutoWatchdog {
 
                             if (pendingServerCmd == "CLEAR_DTCS") {
                                 pendingServerCmd = ""
-                                Log.i(TAG, "WO-301: Executing Mode 04 Clear DTCs & Reset CEL on vehicle ECU...")
-                                val m04Resp = sendAtCommand(outs, ins, "04", 2500L).replace("\r", " ").replace("\n", " ").trim()
-                                Thread.sleep(600)
-                                executeFullDtcAndMode06Scan(
-                                    serverBaseUrl, outs, ins, detectedVin, isHemiV8, frame,
-                                    "Mode 04 Clear Executed ($m04Resp)"
-                                )
-                                ackServerCmd(serverBaseUrl, "Mode $04 Clear Executed ($m04Resp) + Post-Clear Verification Complete")
+                                if (speedMph > 2) {
+                                    val blkMsg = "SAFETY BLOCK: Vehicle moving (${speedMph} MPH) — park at 0 MPH before clearing DTCs."
+                                    reportToThor(serverBaseUrl, detectedVin, blkMsg, frame, saveToDb = false)
+                                    ackServerCmd(serverBaseUrl, blkMsg)
+                                } else {
+                                    Log.i(TAG, "WO-303: Executing Stationary-Verified Mode 04 Clear DTCs & Reset CEL...")
+                                    val m04Resp = sendAtCommand(outs, ins, "04", 2500L).replace("\r", " ").replace("\n", " ").trim()
+                                    Thread.sleep(700)
+                                    executeFullDtcAndMode06Scan(
+                                        serverBaseUrl, outs, ins, detectedVin, isHemiV8, frame,
+                                        "Mode 04 Clear Executed ($m04Resp)"
+                                    )
+                                    ackServerCmd(serverBaseUrl, "Mode $04 Clear Executed ($m04Resp) + Post-Clear Verification Complete")
+                                }
+                            } else if (pendingServerCmd == "FREEZE_FRAME_SCAN") {
+                                pendingServerCmd = ""
+                                val ffObj = readMode02FreezeFrame(outs, ins)
+                                val jOut = JSONObject().put("scan_type", "FREEZE_FRAME_SCAN").put("freeze_frame_m02", ffObj)
+                                val msg = if (ffObj.optString("dtc", "").isNotEmpty()) "Mode $02 Freeze-Frame Captured (${ffObj.optString("dtc")})" else "Mode $02 Freeze-Frame Empty (0 Stored Freeze-Frame DTCs)"
+                                reportToThor(serverBaseUrl, detectedVin, msg, frame, saveToDb = true, moduleReportJson = jOut.toString())
+                                ackServerCmd(serverBaseUrl, msg)
+                            } else if (pendingServerCmd == "READINESS_SCAN") {
+                                pendingServerCmd = ""
+                                val imObj = readImReadinessAndCounters(outs, ins)
+                                val jOut = JSONObject().put("scan_type", "READINESS_SCAN").put("im_readiness", imObj)
+                                val msg = "Emissions I/M Readiness Scanned (MIL=${if (imObj.optBoolean("mil_on")) "ON" else "OFF"}, DTCs=${imObj.optInt("dtc_count", 0)}, MilesSinceClear=${imObj.optInt("miles_since_clear", 0)})"
+                                reportToThor(serverBaseUrl, detectedVin, msg, frame, saveToDb = false, moduleReportJson = jOut.toString())
+                                ackServerCmd(serverBaseUrl, msg)
                             } else if (pendingServerCmd == "FULL_SCAN") {
                                 pendingServerCmd = ""
                                 Log.i(TAG, "Executing Boss On-Demand Full Mode 03/07/0A/06 Diagnostic Scan...")
@@ -588,6 +772,13 @@ object ObdLinkAutoWatchdog {
                                     frame, saveToDb = true,
                                     moduleReportJson = actOut.reportJson.toString()
                                 )
+                                if (tName == "CLEAR_ALL_MODULES" && actOut.summaryLine.contains("CLEARED")) {
+                                    Thread.sleep(700)
+                                    executeFullDtcAndMode06Scan(
+                                        serverBaseUrl, outs, ins, detectedVin, isHemiV8, frame,
+                                        "Post Clear-All-Modules Verification"
+                                    )
+                                }
                                 ackServerCmd(serverBaseUrl, actOut.summaryLine)
                             }
 
@@ -742,6 +933,13 @@ object ObdLinkAutoWatchdog {
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "OBD Watchdog cycle note: ${e.message}")
+                    val nowCatchMs = System.currentTimeMillis()
+                    val srchTxt = "SEARCHING — Bluetooth ON, waiting for OBDLink MX+ 19148 (Turn Ignition to KOEO or Start Engine)"
+                    if (srchTxt != lastBtStatusText || (nowCatchMs - lastBtStatusReportMs) >= 45_000L) {
+                        lastBtStatusText = srchTxt
+                        lastBtStatusReportMs = nowCatchMs
+                        reportToThor(serverBaseUrl, "PHONE_OBD_WATCHDOG_PING", "Phone Watchdog Status Ping", srchTxt, saveToDb = false)
+                    }
                 } finally {
                     try { socket?.close() } catch (_: Exception) {}
                 }
