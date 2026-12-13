@@ -355,26 +355,21 @@ class MainActivity : AppCompatActivity() {
         }
         orbGrid.addView(buildTwoColRow(tasksCard, thoughtsCard))
 
-        // Row 7B (WO-299): Featured Full-Width Daily Viking TV News Show ("Thor 360s TV News")
+        // Row 7B (WO-300): Asgard 360 — Pixel-Matched Orb Tile via buildTwoColRow
         val (tvNewsCard, tvNewsRefs) = buildClassicOrbTile(
-            label = "Thor 360s TV News",
+            label = "Asgard 360",
             iconRes = R.drawable.orb_classic_bronze,
             accentHex = "#F59E0B",
             initialStatus = "ON AIR",
         ) {
             openInBrowser("$CLOUD_URL/digest?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
         }
-        val tvNewsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                bottomMargin = dp(10)
-            }
-            addView(tvNewsCard)
+        val tvNewsSpacer = View(this).apply {
+            visibility = View.INVISIBLE
+            isClickable = false
+            isFocusable = false
         }
-        orbGrid.addView(tvNewsRow)
+        orbGrid.addView(buildTwoColRow(tvNewsCard, tvNewsSpacer))
 
         // Live badge refresh for Thor 360s TV News broadcast status
         kotlin.concurrent.thread(start = true, isDaemon = true) {
