@@ -53,6 +53,9 @@ class MainActivity : AppCompatActivity() {
     private var torchOrbRefs: OrbTileRefs? = null
     private var rearCamOrbRefs: OrbTileRefs? = null
     private var ravenOrbRefs: OrbTileRefs? = null
+    private var localReflexOrbRefs: OrbTileRefs? = null
+    private var roadSignalOrbRefs: OrbTileRefs? = null
+    private var lastSignalBadgeKey: String = ""
     private var ravenCenterBadgeTv: TextView? = null
     private var lastUiStateMask: Int = -1
 
@@ -332,6 +335,39 @@ class MainActivity : AppCompatActivity() {
         }
         orbGrid.addView(buildTwoColRow(thoughtsCard, tasksCard))
 
+        // Row 8: WO-258 Local-First Reflex Toggle + WO-256 Live Road Signal Telemetry
+        val initReflexOn = ThorLocalReflexRouter.isLocalFirstEnabled(this)
+        val (reflexCard, reflexRefs) = buildClassicOrbTile(
+            label = "Local Reflex",
+            iconRes = R.drawable.orb_classic_teal,
+            accentHex = "#22D3EE",
+            initialStatus = if (initReflexOn) "LOCAL" else "CLOUD",
+        ) {
+            val nowOn = ThorLocalReflexRouter.toggleLocalFirst(this@MainActivity)
+            Toast.makeText(
+                this@MainActivity,
+                if (nowOn) "Local-First Reflex ON (0ms local toggles + Gemma; cloud auto-handoff)"
+                else "Cloud Fast-Path ON (Sovereign VPS primary; Gemma dead-zone auto-failover)",
+                Toast.LENGTH_SHORT
+            ).show()
+            updateVoiceToggleButtonAppearance(force = true)
+        }
+        localReflexOrbRefs = reflexRefs
+
+        val initSig = NetworkSentinel.refreshOneShotSnapshot(this)
+        val (signalCard, signalRefs) = buildClassicOrbTile(
+            label = "Road Signal",
+            iconRes = R.drawable.orb_classic_sapphire,
+            accentHex = "#38BDF8",
+            initialStatus = initSig.shortBadge(),
+        ) {
+            val snap = if (FloatingThorService.isServiceRunning) NetworkSentinel.latestSnapshot else NetworkSentinel.refreshOneShotSnapshot(this@MainActivity)
+            Toast.makeText(this@MainActivity, snap.spokenSummary(), Toast.LENGTH_LONG).show()
+            updateVoiceToggleButtonAppearance(force = true)
+        }
+        roadSignalOrbRefs = signalRefs
+        orbGrid.addView(buildTwoColRow(reflexCard, signalCard))
+
         // WO-265: Live glowing active-task count / VPS reboot indicator on Scheduled Tasks orb
         kotlin.concurrent.thread(start = true, isDaemon = true) {
             try {
@@ -545,6 +581,8 @@ class MainActivity : AppCompatActivity() {
         torchOrbRefs = null
         rearCamOrbRefs = null
         ravenOrbRefs = null
+        localReflexOrbRefs = null
+        roadSignalOrbRefs = null
         ravenCenterBadgeTv = null
         super.onDestroy()
     }
@@ -846,13 +884,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateVoiceToggleButtonAppearance(force: Boolean = false) {
+        val localReflexOn = ThorLocalReflexRouter.isLocalFirstEnabled(this)
+        val sigSnap = if (FloatingThorService.isServiceRunning && NetworkSentinel.latestSnapshot.updatedAtMs > 0L) {
+            NetworkSentinel.latestSnapshot
+        } else {
+            NetworkSentinel.refreshOneShotSnapshot(this)
+        }
+        val sigKey = "${sigSnap.state}|${sigSnap.shortBadge()}"
         val stateMask =
             (if (FloatingThorService.isServiceRunning) 1 else 0) or
             (if (ThorDisplayShareService.isDisplayShareActive) 2 else 0) or
             (if (ThorFlashlightAndLensService.isTorchOn) 4 else 0) or
-            (if (ThorFlashlightAndLensService.isRearCameraActive) 8 else 0)
-        if (!force && stateMask == lastUiStateMask) return
+            (if (ThorFlashlightAndLensService.isRearCameraActive) 8 else 0) or
+            (if (localReflexOn) 16 else 0)
+        if (!force && stateMask == lastUiStateMask && sigKey == lastSignalBadgeKey) return
         lastUiStateMask = stateMask
+        lastSignalBadgeKey = sigKey
         voiceOrbRefs?.let { refs ->
             val on = FloatingThorService.isServiceRunning
             refs.ringFrame.background = makeOrbRingDrawable(if (on) "#22C55E" else "#B45309", if (on) 3 else 2)
@@ -903,6 +950,27 @@ class MainActivity : AppCompatActivity() {
                 if (on) "#10B981" else "#64748B",
                 if (on) "#6EE7B7" else "#CBD5E1",
             )
+        }
+
+        localReflexOrbRefs?.let { refs ->
+            refs.ringFrame.background = makeOrbRingDrawable(if (localReflexOn) "#22D3EE" else "#334155", if (localReflexOn) 3 else 2)
+            refs.card.background = makeNorsePanelDrawable(if (localReflexOn) "#CC082630" else "#CC0A1120", if (localReflexOn) "#6622D3EE" else "#3322D3EE", 18)
+            styleStatusPill(
+                refs.statusPill,
+                if (localReflexOn) "LOCAL" else "CLOUD",
+                if (localReflexOn) "#083344" else "#172033",
+                if (localReflexOn) "#22D3EE" else "#64748B",
+                if (localReflexOn) "#A5F3FC" else "#CBD5E1",
+            )
+        }
+
+        roadSignalOrbRefs?.let { refs ->
+            val st = sigSnap.state
+            val ringHex = when (st) { "GREEN" -> "#22C55E"; "DEGRADED" -> "#F59E0B"; else -> "#EF4444" }
+            val fillHex = when (st) { "GREEN" -> "#0A2F1C"; "DEGRADED" -> "#451A03"; else -> "#3B0A0A" }
+            val txtHex = when (st) { "GREEN" -> "#86EFAC"; "DEGRADED" -> "#FDE68A"; else -> "#FCA5A5" }
+            refs.ringFrame.background = makeOrbRingDrawable(ringHex, 2)
+            styleStatusPill(refs.statusPill, sigSnap.shortBadge(), fillHex, ringHex, txtHex)
         }
     }
 

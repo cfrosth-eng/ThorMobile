@@ -269,6 +269,11 @@ class FloatingThorService : Service() {
     private lateinit var localBrain: ThorLocalBrain
     private val outboxExecutor = Executors.newSingleThreadExecutor()
     @Volatile private var offlineModeActive = false
+    @Volatile private var localFirstTurnOnline = false
+    @Volatile private var forceCloudHandoffOnce = false
+    @Volatile private var pendingCloudHandoffPcm: ByteArray? = null
+    @Volatile private var lastSignalPushMs = 0L
+    @Volatile private var lastSignalPushKey = ""
     @Volatile private var valleyReconnectAttempts = 0
     @Volatile private var activeConnectionTier = 3 // 3=Cloud, 2=Laptop Tether, 1=Phone Standalone
     private val tierProbeExecutor = Executors.newSingleThreadExecutor()
@@ -398,6 +403,36 @@ class FloatingThorService : Service() {
                 }
             }
             RavenCenterActivity.flushOfflineQueueInBackground(this@FloatingThorService)
+            ThorLocalReflexRouter.flushQueuedQuickNotesInBackground(this@FloatingThorService)
+        }
+        networkSentinel.onConnectionLost = {
+            var sessToHandover = 0
+            synchronized(lock) {
+                if (activeSession != 0 && activeConnectionTier == 3 && !offlineModeActive && !destroyed && !isStandby) {
+                    socketReady = false
+                    socketDroppedDuringTurn = true
+                    try { webSocket?.cancel() } catch (_: Exception) {}
+                    webSocket = null
+                    sessToHandover = activeSession
+                }
+            }
+            if (sessToHandover != 0) {
+                Log.w(TAG_WS, "WO-256 Proactive Dead-Zone Handover: fast-failing active session $sessToHandover to Tier 2/1.")
+                connectTier2OrTier1Offline(sessToHandover)
+            }
+        }
+        networkSentinel.onSignalChanged = { snap ->
+            val nowMs = SystemClock.elapsedRealtime()
+            val key = "${snap.state}|${snap.networkType}|${snap.level}|${if (snap.dbm in -150..-30) snap.dbm / 6 else 0}"
+            if (key != lastSignalPushKey && (nowMs - lastSignalPushMs) >= 8000L) {
+                lastSignalPushKey = key
+                lastSignalPushMs = nowMs
+                synchronized(lock) {
+                    if (socketReady && webSocket != null) {
+                        try { webSocket?.send(snap.toTelemetryJson().toString()) } catch (_: Exception) {}
+                    }
+                }
+            }
         }
         networkSentinel.startMonitoring()
         if (networkSentinel.isConnected) {
@@ -538,12 +573,18 @@ class FloatingThorService : Service() {
                     lastKnownLon = lon
                     lastKnownSpeedMph = spdMph
                     lastKnownHeading = hdg
+                    val sigNow = networkSentinel.currentSnapshot()
                     val payload = org.json.JSONObject()
                         .put("type", "gps_update")
                         .put("lat", lat)
                         .put("lon", lon)
                         .put("speed_mph", Math.round(spdMph * 10.0) / 10.0)
                         .put("heading", Math.round(hdg))
+                        .put("signal_state", sigNow.state)
+                        .put("network_type", sigNow.networkType)
+                        .put("signal_transport", sigNow.transport)
+                        .put("signal_level", sigNow.level)
+                        .apply { if (sigNow.dbm in -150..-30) put("signal_dbm", sigNow.dbm) }
                         .toString()
                     synchronized(lock) {
                         if (socketReady && webSocket != null) {
@@ -1320,27 +1361,30 @@ class FloatingThorService : Service() {
         }
     }
 
-    private fun enterOfflineLocalSession(id: Int) {
+    private fun enterOfflineLocalSession(id: Int, isLocalFirstOnline: Boolean = false) {
         synchronized(lock) {
             if (id != activeSession || destroyed) return
             micSettling = false
             socketReady = false
             offlineModeActive = true
+            localFirstTurnOnline = isLocalFirstOnline
             offlineSpeechDetected = false
             val now = SystemClock.elapsedRealtime()
             offlineStartedMs = now
             offlineLastVoiceMs = now
             offlineTurnBuffer.reset()
+            // WO-255 fix: drain pre-roll into offlineTurnBuffer only; complete utterance is saved once to outbox if truly offline
             preRoll.drain { chunk ->
                 offlineTurnBuffer.write(chunk, 0, chunk.size)
-                val ts = System.currentTimeMillis()
-                outboxExecutor.execute {
-                    try { db.outboxDao().insertAudio(OutboxAudio(timestamp = ts, audioData = chunk)) } catch (_: Exception) {}
-                }
             }
         }
-        Log.i(TAG_AUDIO, "Entered Offline Local Brain session (session=$id)")
-        mainHandler.post { toast("Tier 1 Offline: Gemma 4 + Michael Caine Voice listening...") }
+        Log.i(TAG_AUDIO, "Entered Local Brain session (session=$id, localFirstOnline=$isLocalFirstOnline)")
+        mainHandler.post {
+            toast(
+                if (isLocalFirstOnline) "Local Reflex Mode: On-Device Gemma + Caine listening..."
+                else "Tier 1 Offline: Gemma 4 + Michael Caine Voice listening..."
+            )
+        }
     }
 
     private fun connectTier2OrTier1Offline(id: Int) {
@@ -1371,7 +1415,16 @@ class FloatingThorService : Service() {
     private fun openBridgeSocket(id: Int) {
         // WO-210 Seamless 3-Tier Handover:
         // Tier 3 (Cloud) when online -> Tier 2 (Dell XPS USB/Hotspot Tether) -> Tier 1 (Phone Gemma 4 E2B + Michael Caine INT8)
-        if (!networkSentinel.isConnected || valleyReconnectAttempts >= 2) {
+        // WO-258 Opt-In Local-First Reflex Routing (default OFF -> Cloud Tier 3 fast-path)
+        val cloudOverride = forceCloudHandoffOnce
+        forceCloudHandoffOnce = false
+        if (!cloudOverride && ThorLocalReflexRouter.isLocalFirstEnabled(this) && networkSentinel.isConnected) {
+            activeConnectionTier = 1
+            enterOfflineLocalSession(id, isLocalFirstOnline = true)
+            return
+        }
+        // WO-210 + WO-256 Seamless 3-Tier Handover with Proactive Dead-Zone Fast-Fail:
+        if (networkSentinel.shouldFastFailOffline() || valleyReconnectAttempts >= 2) {
             connectTier2OrTier1Offline(id)
             return
         }
@@ -1544,6 +1597,27 @@ class FloatingThorService : Service() {
                         .toString()
                 )
             } catch (_: Exception) {}
+            try {
+                ws.send(networkSentinel.currentSnapshot().toTelemetryJson().toString())
+            } catch (_: Exception) {}
+            val handoffBytes = pendingCloudHandoffPcm
+            if (handoffBytes != null && handoffBytes.isNotEmpty()) {
+                pendingCloudHandoffPcm = null
+                awaitingThorReply = true
+                awaitingReplySinceMs = SystemClock.elapsedRealtime()
+                try {
+                    var off = 0
+                    while (off < handoffBytes.size) {
+                        val len = minOf(32000, handoffBytes.size - off)
+                        ws.send(handoffBytes.toByteString(off, len))
+                        off += len
+                    }
+                    ws.send("END_OF_TURN")
+                    Log.i(TAG_WS, "WO-258 Cloud Handoff burst sent (${handoffBytes.size} PCM bytes).")
+                } catch (e: Exception) {
+                    Log.e(TAG_WS, "WO-258 Cloud Handoff send failed", e)
+                }
+            }
             if (ThorFlashlightAndLensService.isRearCameraActive && ThorFlashlightAndLensService.latestCamFrameJson.isNotEmpty()) {
                 try { ws.send(ThorFlashlightAndLensService.latestCamFrameJson) } catch (_: Exception) {}
             } else if (ThorDisplayShareService.isDisplayShareActive) {
@@ -1895,7 +1969,7 @@ class FloatingThorService : Service() {
                         // HILL-HOPPER VALLEY RECOVERY:
                         // Keep activeSession & microphone capture running into preRoll for up to 12 reconnect attempts (~14 seconds)
                         // so when Boss crests the next hill, preRoll bursts the entire uninterrupted sentence to thor-api!
-                        val maxRetries = if (activeConnectionTier == 2 || !networkSentinel.isConnected) 0 else 2
+                        val maxRetries = if (activeConnectionTier == 2 || networkSentinel.shouldFastFailOffline()) 0 else if (networkSentinel.isMarginalSignal()) 1 else 2
                         if (valleyReconnectAttempts <= maxRetries) {
                             val retryDelayMs = if (wasReady) 800L else 1100L
                             mainHandler.postDelayed({
@@ -1947,30 +2021,62 @@ class FloatingThorService : Service() {
         outboxExecutor.execute {
             try {
                 val pending = db.outboxDao().getPendingAudio()
-                if (pending.isNotEmpty()) {
-                    // STORAGE AUTO-PURGE GUARD: Immediately delete any item older than 24h or beyond the newest 20 items
-                    val cutoffMs = System.currentTimeMillis() - (24L * 3600L * 1000L)
-                    if (pending.size > 20) {
-                        for (oldItem in pending.dropLast(20)) {
-                            try { db.outboxDao().deleteAudio(oldItem) } catch (_: Exception) {}
-                        }
-                    }
-                    for (item in pending) {
-                        if (item.timestamp < cutoffMs) {
-                            try { db.outboxDao().deleteAudio(item) } catch (_: Exception) {}
-                        }
-                    }
-                    Log.d(TAG_WS, "Flushing ${pending.size} offline chunks to Thor...")
-                    var targetWs: WebSocket? = null
-                    synchronized(lock) { targetWs = webSocket }
+                if (pending.isEmpty()) return@execute
 
-                    if (targetWs != null && socketReady) {
-                        for (audio in pending) {
-                            targetWs!!.send(audio.audioData.toByteString(0, audio.audioData.size))
-                            db.outboxDao().deleteAudio(audio)
-                        }
-                        Log.d(TAG_WS, "Offline memory sync complete.")
+                // WO-255 STORAGE AUTO-PURGE GUARD (fixed: filter valid items BEFORE transmitting)
+                val nowMs = System.currentTimeMillis()
+                val cutoffMs = nowMs - (24L * 3600L * 1000L)
+                val keepList = if (pending.size > 20) {
+                    for (oldItem in pending.dropLast(20)) {
+                        try { db.outboxDao().deleteAudio(oldItem) } catch (_: Exception) {}
                     }
+                    pending.takeLast(20)
+                } else {
+                    pending
+                }
+
+                val validToSend = ArrayList<OutboxAudio>()
+                for (item in keepList) {
+                    if (item.timestamp < cutoffMs || item.audioData.size < 3200) {
+                        try { db.outboxDao().deleteAudio(item) } catch (_: Exception) {}
+                    } else {
+                        validToSend.add(item)
+                    }
+                }
+                if (validToSend.isEmpty()) return@execute
+
+                var targetWs: WebSocket? = null
+                synchronized(lock) { targetWs = webSocket }
+                if (targetWs == null || !socketReady) return@execute
+
+                val sigSnap = networkSentinel.currentSnapshot()
+                Log.i(TAG_WS, "WO-255 Flushing ${validToSend.size} valid offline clip(s) with staleness telemetry...")
+                for (audio in validToSend) {
+                    val flushAtMs = System.currentTimeMillis()
+                    val holdMs = (flushAtMs - audio.timestamp).coerceAtLeast(0L)
+                    val ageSec = holdMs / 1000L
+                    val metaJson = org.json.JSONObject()
+                        .put("type", "outbox_audio_meta")
+                        .put("outbox_id", audio.id)
+                        .put("recorded_at_ms", audio.timestamp)
+                        .put("flushed_at_ms", flushAtMs)
+                        .put("buffer_hold_ms", holdMs)
+                        .put("age_sec", ageSec)
+                        .put("network_type", sigSnap.networkType)
+                        .put("signal_state", sigSnap.state)
+                        .put("signal_level", sigSnap.level)
+                        .apply { if (sigSnap.dbm in -150..-30) put("signal_dbm", sigSnap.dbm) }
+                        .toString()
+                    targetWs!!.send(metaJson)
+                    var off = 0
+                    while (off < audio.audioData.size) {
+                        val len = minOf(32000, audio.audioData.size - off)
+                        targetWs!!.send(audio.audioData.toByteString(off, len))
+                        off += len
+                    }
+                    targetWs!!.send("END_OF_TURN")
+                    db.outboxDao().deleteAudio(audio)
+                    Log.i(TAG_WS, "WO-255 Flushed outbox id=${audio.id} (age=${ageSec}s, hold=${holdMs}ms, bytes=${audio.audioData.size})")
                 }
             } catch (e: Exception) {
                 Log.e(TAG_WS, "Error flushing Outbox", e)
@@ -2344,13 +2450,19 @@ class FloatingThorService : Service() {
                             val silenceMs = now - offlineLastVoiceMs
                             val totalMs = now - offlineStartedMs
                             if ((offlineSpeechDetected && offlineTurnBuffer.size() >= 16000 && silenceMs >= 1300L) || offlineTurnBuffer.size() >= 384000) {
+                                val wasLocalFirstOnline = localFirstTurnOnline
+                                val snapSess = activeSession
                                 offlineModeActive = false
+                                localFirstTurnOnline = false
                                 val recordedPcm = offlineTurnBuffer.toByteArray()
                                 offlineTurnBuffer.reset()
-                                Log.i(TAG_AUDIO, "Dispatching ${recordedPcm.size} PCM bytes to Gemma 4 Local Brain.")
+                                Log.i(TAG_AUDIO, "Dispatching ${recordedPcm.size} PCM bytes to Gemma 4 Local Brain (localFirstOnline=$wasLocalFirstOnline).")
+                                if (!wasLocalFirstOnline) {
+                                    val recTs = System.currentTimeMillis()
                                     outboxExecutor.execute {
-                                        try { db.outboxDao().insertAudio(OutboxAudio(timestamp = System.currentTimeMillis(), audioData = recordedPcm)) } catch (_: Exception) {}
+                                        try { db.outboxDao().insertAudio(OutboxAudio(timestamp = recTs, audioData = recordedPcm)) } catch (_: Exception) {}
                                     }
+                                }
                                 localBrain.processOfflineVoiceTurn(
                                     pcm16kMono = recordedPcm,
                                     onStartSpeaking = {
@@ -2360,6 +2472,17 @@ class FloatingThorService : Service() {
                                         playbackBusy = false
                                         lastPlaybackTime = SystemClock.elapsedRealtime()
                                         mainHandler.post { stopStreamingAudio() }
+                                    },
+                                    localFirstOnlineMode = wasLocalFirstOnline,
+                                    onCloudHandoffRequested = {
+                                        mainHandler.post {
+                                            if (snapSess == activeSession && !destroyed && !isStandby) {
+                                                pendingCloudHandoffPcm = recordedPcm
+                                                forceCloudHandoffOnce = true
+                                                toast("Escalating to Sovereign Cloud Thor...")
+                                                openBridgeSocket(snapSess)
+                                            }
+                                        }
                                     }
                                 )
                             } else if (!offlineSpeechDetected && totalMs >= 6500L) {

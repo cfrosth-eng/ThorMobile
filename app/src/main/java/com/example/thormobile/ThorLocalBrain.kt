@@ -27,9 +27,17 @@ class ThorLocalBrain(private val context: Context) {
         private const val TAG = "ThorLocalBrain"
         const val MODEL_FILENAME = "gemma-4-E2B-it.litertlm"
         private const val SYSTEM_PROMPT =
-            "You are Thor, Centh's loyal, sharp-witted British AI assistant running in offline dead-zone mode on his Samsung Galaxy Note 20 Ultra. " +
+            "You are Thor, Centh's loyal, sharp-witted British AI assistant running locally on his Samsung Galaxy Note 20 Ultra. " +
             "Answer in 1 to 3 concise, direct spoken sentences with zero markdown formatting. " +
-            "If Centh asks to turn ON the flashlight or torch, begin with [ACTION:TORCH_ON]. If he asks to turn OFF the flashlight or torch, begin with [ACTION:TORCH_OFF]."
+            "Local Action Tags (prefix your reply with the exact tag when Centh asks): " +
+            "[ACTION:TORCH_ON] (flashlight on), [ACTION:TORCH_OFF] (flashlight off), " +
+            "[ACTION:REAR_CAM_ON] (open rear camera), [ACTION:REAR_CAM_OFF] (close rear camera), " +
+            "[ACTION:BATTERY_STATUS] (phone battery), [ACTION:SIGNAL_STATUS] (cell signal/dead zone), " +
+            "[ACTION:OPEN_RAVEN] (open Raven messages), [ACTION:OPEN_OBD] (open OBD console), " +
+            "[ACTION:QUICK_NOTE:<short note text>] (save a quick note)."
+        private const val CLOUD_HANDOFF_ADDENDUM =
+            " You are currently ONLINE in Local-First Reflex Mode. Handle instant hardware toggles, battery, signal, time, quick notes, or simple chat locally. " +
+            "If Centh asks for live web search, Google Maps, cheapest gas, weather, SMS, email, calendar, car diagnostics, or deep coding/reasoning, respond ONLY with [ACTION:HANDOFF_CLOUD]."
     }
 
     private val executor = Executors.newSingleThreadExecutor()
@@ -137,7 +145,9 @@ class ThorLocalBrain(private val context: Context) {
     fun processOfflineVoiceTurn(
         pcm16kMono: ByteArray,
         onStartSpeaking: (() -> Unit)? = null,
-        onFinishedSpeaking: (() -> Unit)? = null
+        onFinishedSpeaking: (() -> Unit)? = null,
+        localFirstOnlineMode: Boolean = false,
+        onCloudHandoffRequested: (() -> Unit)? = null
     ) {
         executor.execute {
             try {
@@ -152,8 +162,10 @@ class ThorLocalBrain(private val context: Context) {
                 }
 
                 val wavBytes = wrapPcm16MonoInWav(pcm16kMono, 16000)
+                val liveCtx = ThorLocalReflexRouter.buildLocalDeviceContext(context)
+                val fullSys = SYSTEM_PROMPT + " " + liveCtx + (if (localFirstOnlineMode) CLOUD_HANDOFF_ADDENDUM else "")
                 val convConfig = ConversationConfig(
-                    Contents.of(SYSTEM_PROMPT),
+                    Contents.of(fullSys),
                     emptyList(),
                     emptyList(),
                     SamplerConfig(40, 0.9, 0.4, 42)
@@ -172,14 +184,24 @@ class ThorLocalBrain(private val context: Context) {
                         .ifEmpty { response.toString().trim() }
 
                     var cleanReply = replyText
-                        if (cleanReply.contains("[ACTION:TORCH_ON]", ignoreCase = true)) {
-                            ThorFlashlightAndLensService.setTorch(context, true)
-                            cleanReply = cleanReply.replace("[ACTION:TORCH_ON]", "", ignoreCase = true).trim()
-                        } else if (cleanReply.contains("[ACTION:TORCH_OFF]", ignoreCase = true)) {
-                            ThorFlashlightAndLensService.setTorch(context, false)
-                            cleanReply = cleanReply.replace("[ACTION:TORCH_OFF]", "", ignoreCase = true).trim()
-                        }
-                        Log.i(TAG, "Gemma 4 E2B offline reply: $cleanReply")
+                    if (localFirstOnlineMode && cleanReply.contains("[ACTION:HANDOFF_CLOUD]", ignoreCase = true)) {
+                        Log.i(TAG, "WO-258 Local-First Reflex requested seamless cloud handoff.")
+                        onCloudHandoffRequested?.invoke()
+                        return@execute
+                    }
+                    val actionRegex = Regex("""\[ACTION:([A-Z_]+)(?::([^\]]*))?\]""", RegexOption.IGNORE_CASE)
+                    var actionFallbackReply: String? = null
+                    for (m in actionRegex.findAll(cleanReply)) {
+                        val tag = m.groupValues[1]
+                        val payload = m.groupValues.getOrNull(2) ?: ""
+                        val resTxt = ThorLocalReflexRouter.executeActionTag(context, tag, payload)
+                        if (!resTxt.isNullOrBlank()) actionFallbackReply = resTxt
+                    }
+                    cleanReply = actionRegex.replace(cleanReply, "").trim()
+                    if (cleanReply.isEmpty() && !actionFallbackReply.isNullOrBlank()) {
+                        cleanReply = actionFallbackReply!!
+                    }
+                    Log.i(TAG, "Gemma 4 E2B local reply: $cleanReply")
                     speakOffline(
                         cleanReply.ifEmpty { "I heard you, Boss, and logged your audio to the offline outbox." },
                         onStartSpeaking,
