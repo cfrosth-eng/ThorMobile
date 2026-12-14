@@ -29,6 +29,11 @@ object ObdLinkAutoWatchdog {
     @Volatile private var running = false
     @Volatile var cloudWatchdogMode: String = "auto"
     @Volatile var pendingServerCmd: String = ""
+    @Volatile var currentBtState: String = "INITIALIZING"
+    private val liveUploadExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ObdLiveUploadWorker").apply { isDaemon = true }
+    }
+    private val liveUploadInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val ringBuffer = LinkedList<String>()
     private val reportedFaultsThisDrive = HashSet<String>()
     private val http = OkHttpClient.Builder()
@@ -69,9 +74,11 @@ object ObdLinkAutoWatchdog {
     private fun syncCloudWatchdogStatus(serverBaseUrl: String) {
         try {
             val cleanBase = serverBaseUrl.trimEnd('/')
+            val qMode = URLEncoder.encode(cloudWatchdogMode, "UTF-8")
+            val qBt = URLEncoder.encode(currentBtState, "UTF-8")
             val modeReq = Request.Builder()
-                .url("$cleanBase/api/obd-live?action=status&t=${System.currentTimeMillis()}")
-                .header("User-Agent", "ThorObdWatchdog/18.3 (Samsung-Note20Ultra)")
+                .url("$cleanBase/api/obd-live?action=status&phone_mode=$qMode&bt_state=$qBt&t=${System.currentTimeMillis()}")
+                .header("User-Agent", "ThorObdWatchdog/20.0 (Samsung-Note20Ultra)")
                 .get()
                 .build()
             http.newCall(modeReq).execute().use { r ->
@@ -460,11 +467,18 @@ object ObdLinkAutoWatchdog {
                 var lastValidFrame = ""
 
                 try {
-                    // WO-301: Always sync cloud mode/commands before BT loop (flat-rate VPS = $0.00)
-                    // Fixes stuck-OFF dead loop and lets Boss's LIVE STREAM / Clear DTCs wake phone immediately.
+                    // WO-305: Sync cloud mode/commands every 3s in OFF mode (flat-rate VPS = $0.00) for snappy mode switches
                     syncCloudWatchdogStatus(serverBaseUrl)
                     if (cloudWatchdogMode == "off" && pendingServerCmd.isEmpty()) {
-                        Thread.sleep(15_000L)
+                        currentBtState = "OFF_STANDBY"
+                        val offTxt = "PhoneWatchdog: OFF_STANDBY | Bluetooth Socket Free for OBDLink App | Mode: OFF"
+                        val nowOffMs = System.currentTimeMillis()
+                        if (offTxt != lastBtStatusText || (nowOffMs - lastBtStatusReportMs) >= 60_000L) {
+                            lastBtStatusText = offTxt
+                            lastBtStatusReportMs = nowOffMs
+                            reportToThor(serverBaseUrl, "PHONE_OBD_WATCHDOG_PING", "Phone Watchdog Status Ping", offTxt, saveToDb = false)
+                        }
+                        Thread.sleep(3_000L)
                         continue
                     }
 
@@ -487,15 +501,17 @@ object ObdLinkAutoWatchdog {
                     }
                     val nowBtMs = System.currentTimeMillis()
                     if (adapter == null || !adapter.isEnabled) {
-                        val stTxt = "BT_OFF — Turn Bluetooth ON on Note 20 Ultra to link OBDLink MX+ 19148"
-                        if (stTxt != lastBtStatusText || (nowBtMs - lastBtStatusReportMs) >= 45_000L) {
+                        currentBtState = "BT_OFF"
+                        val stTxt = "BT_OFF — Turn Bluetooth ON on Note 20 Ultra to link OBDLink MX+ 19148 | Mode: ${cloudWatchdogMode.uppercase()}"
+                        if (stTxt != lastBtStatusText || (nowBtMs - lastBtStatusReportMs) >= 30_000L) {
                             lastBtStatusText = stTxt
                             lastBtStatusReportMs = nowBtMs
                             reportToThor(serverBaseUrl, "PHONE_OBD_WATCHDOG_PING", "Phone Watchdog Status Ping", stTxt, saveToDb = false)
                         }
                     } else if (obdDevice == null) {
-                        val stTxt = "BT_ON — OBDLink MX+ not paired in Android Bluetooth settings"
-                        if (stTxt != lastBtStatusText || (nowBtMs - lastBtStatusReportMs) >= 60_000L) {
+                        currentBtState = "NOT_PAIRED"
+                        val stTxt = "BT_ON — OBDLink MX+ not paired in Android Bluetooth settings | Mode: ${cloudWatchdogMode.uppercase()}"
+                        if (stTxt != lastBtStatusText || (nowBtMs - lastBtStatusReportMs) >= 45_000L) {
                             lastBtStatusText = stTxt
                             lastBtStatusReportMs = nowBtMs
                             reportToThor(serverBaseUrl, "PHONE_OBD_WATCHDOG_PING", "Phone Watchdog Status Ping", stTxt, saveToDb = false)
@@ -517,19 +533,29 @@ object ObdLinkAutoWatchdog {
                         val ins = socket.inputStream
                         val outs = socket.outputStream
 
+                        currentBtState = "CONNECTED"
                         sendAtCommand(outs, ins, "ATZ", 1000L)
-                        sendAtCommand(outs, ins, "ATE0", 700L)
-                        sendAtCommand(outs, ins, "ATL0", 700L)
-                        sendAtCommand(outs, ins, "ATH0", 700L)
-                        sendAtCommand(outs, ins, "ATS1", 700L)
+                        sendAtCommand(outs, ins, "ATE0", 600L)
+                        sendAtCommand(outs, ins, "ATL0", 600L)
+                        sendAtCommand(outs, ins, "ATH0", 600L)
+                        sendAtCommand(outs, ins, "ATS1", 600L)
                         sendAtCommand(outs, ins, "ATSP0", 1200L)
+                        // WO-305: STN2255 aggressive adaptive timing & snappy 100ms bus timeout for true high-speed LIVE gauges
+                        sendAtCommand(outs, ins, "ATAT2", 500L)
+                        sendAtCommand(outs, ins, "ATST19", 500L)
 
-                        val vinHex = sendAtCommand(outs, ins, "0902", 2800L)
+                        val vinHex = sendAtCommand(outs, ins, "0902", 2400L)
                         detectedVin = decodeVinIdentifier(vinHex)
                         val isHemiV8 = detectedVin.contains("RAM_57L")
-                        Log.i(TAG, "Connected to OBDLink MX+ | Auto-ID Vehicle: $detectedVin")
+                        Log.i(TAG, "WO-305 Connected to OBDLink MX+ (ATAT2) | Auto-ID Vehicle: $detectedVin")
 
                         var cycle = 0
+                        var coolantF = 75.0
+                        var stft1 = 0.0
+                        var ltft1 = 0.0
+                        var stft2 = 0.0
+                        var ltft2 = 0.0
+                        var mapKpa = 0
                         var iatF = 75.0
                         var mafGps = 0.0
                         var lastGoodMafGps = 0.0
@@ -542,6 +568,23 @@ object ObdLinkAutoWatchdog {
                         var camErrDeg: Double? = null
                         var knockRetardDeg: Double? = null
                         val unsupportedMode22 = HashSet<String>()
+                        val unsupportedStdPids = HashSet<String>()
+                        val pidMissCounts = HashMap<String, Int>()
+                        fun pollStdPid(pid: String, timeoutMs: Long, cacheMiss: Boolean = true): String {
+                            if (cacheMiss && unsupportedStdPids.contains(pid)) return ""
+                            val resp = sendAtCommand(outs, ins, pid, timeoutMs)
+                            if (cacheMiss) {
+                                val up = resp.uppercase()
+                                if (up.isEmpty() || up.contains("NO DATA") || up.contains("7F01") || up.contains("?")) {
+                                    val c = (pidMissCounts[pid] ?: 0) + 1
+                                    pidMissCounts[pid] = c
+                                    if (c >= 3) unsupportedStdPids.add(pid)
+                                } else {
+                                    pidMissCounts[pid] = 0
+                                }
+                            }
+                            return resp
+                        }
                         val knownDtcsThisDrive = HashSet<String>()
                         val driveStartMs = System.currentTimeMillis()
                         var trimCreepStreak = 0
@@ -566,23 +609,39 @@ object ObdLinkAutoWatchdog {
                         var lastConnectedCloudSyncMs = 0L
                         while (running && socket.isConnected && cloudWatchdogMode != "off") {
                             val nowSyncMs = System.currentTimeMillis()
-                            if (nowSyncMs - lastConnectedCloudSyncMs >= 4_000L) {
+                            val syncEveryMs = if (cloudWatchdogMode == "live") 1_500L else 3_000L
+                            if (nowSyncMs - lastConnectedCloudSyncMs >= syncEveryMs) {
                                 lastConnectedCloudSyncMs = nowSyncMs
                                 syncCloudWatchdogStatus(serverBaseUrl)
                             }
                             if (cloudWatchdogMode == "off") {
+                                currentBtState = "OFF_STANDBY"
                                 Log.i(TAG, "Boss switched Watchdog to OFF — closing Bluetooth socket immediately to free OBDLink app.")
+                                reportToThor(
+                                    serverBaseUrl, "PHONE_OBD_WATCHDOG_PING", "Phone Watchdog Status Ping",
+                                    "PhoneWatchdog: OFF_STANDBY | Bluetooth Socket Released for OBDLink App | Mode: OFF",
+                                    saveToDb = false
+                                )
                                 break
                             }
 
-                            val voltsStr = sendAtCommand(outs, ins, "ATRV", 900L)
+                            val isLiveFast = (cloudWatchdogMode == "live")
+                            val fastT = if (isLiveFast) 450L else 850L
+
+                            // TIER 1 (Every tick): Voltage, RPM, Speed, Load, TPS, MAP, MAF
+                            val voltsStr = sendAtCommand(outs, ins, "ATRV", if (isLiveFast) 450L else 850L)
                             val voltsClean = voltsStr.filter { it.isDigit() || it == '.' }
                             val volts = voltsClean.toDoubleOrNull() ?: 14.2
                             if (volts in 7.0..15.8) minCrankVolts = min(minCrankVolts, volts)
 
-                            val rpmRaw = sendAtCommand(outs, ins, "010C", 1300L)
-                            val coolantRaw = sendAtCommand(outs, ins, "0105", 1100L)
-                            val ecuResponding = hasValidEcuHex(rpmRaw, "410C") || hasValidEcuHex(coolantRaw, "4105")
+                            val rpmRaw = sendAtCommand(outs, ins, "010C", if (isLiveFast) 650L else 1100L)
+                            val coolantRaw = if (!isLiveFast || cycle == 0 || cycle % 3 == 0) {
+                                sendAtCommand(outs, ins, "0105", if (isLiveFast) 600L else 1000L)
+                            } else ""
+                            val rawSpdByte = decodeSingleByteOrNull(sendAtCommand(outs, ins, "010D", fastT), "410D")
+                            val ecuResponding = hasValidEcuHex(rpmRaw, "410C") ||
+                                (coolantRaw.isNotEmpty() && hasValidEcuHex(coolantRaw, "4105")) ||
+                                (rawSpdByte != null)
 
                             if (!ecuResponding && pendingServerCmd.isEmpty() && startupSnapshotSent) {
                                 consecutiveBusErrors++
@@ -595,13 +654,75 @@ object ObdLinkAutoWatchdog {
                             }
 
                             val rpm = decodeRpmOrNull(rpmRaw) ?: 0.0
-                            val coolantF = if (hasValidEcuHex(coolantRaw, "4105")) decodeCoolantF(coolantRaw) else 75.0
-                            // WO-304: Filter invalid GM bus-sleep 0xFE/0xFF (158 MPH) speed bytes & sync PCM 0142 volts in same cycle as ATRV
-                            val rawSpdByte = decodeSingleByteOrNull(sendAtCommand(outs, ins, "010D", 900L), "410D")
+                            if (coolantRaw.isNotEmpty() && hasValidEcuHex(coolantRaw, "4105")) {
+                                coolantF = decodeCoolantF(coolantRaw)
+                            } else if (!ecuResponding && !isLiveFast) {
+                                coolantF = 75.0
+                            }
+                            // WO-304: Filter invalid GM bus-sleep 0xFE/0xFF (158 MPH) speed bytes
                             val speedMph = if (rawSpdByte == null || rawSpdByte >= 254 || (rpm < 200.0 && rawSpdByte > 10)) 0 else (rawSpdByte * 0.621371).toInt()
+
                             if (ecuResponding) {
-                                val vModSync = decodeControlModuleVolts(sendAtCommand(outs, ins, "0142", 750L))
-                                if (vModSync > 5.0) pcmVolts = vModSync
+                                loadPct = decodePctByte(sendAtCommand(outs, ins, "0104", fastT), "4104")
+                                tpsPct = decodePctByte(sendAtCommand(outs, ins, "0111", fastT), "4111")
+                                decodeSingleByteOrNull(sendAtCommand(outs, ins, "010B", fastT), "410B")?.let { mapKpa = it }
+
+                                if (isLiveFast || cycle % 2 == 0) {
+                                    val rawMafResp = sendAtCommand(outs, ins, "0110", fastT)
+                                    val parsedMaf = decodeMafGpsOrNull(rawMafResp)
+                                    if (parsedMaf == null) {
+                                        mafGps = lastGoodMafGps
+                                    } else if (parsedMaf <= 0.05 && rpm >= 500.0 && mapKpa >= 20) {
+                                        consecutiveZeroMafTicks++
+                                        if (consecutiveZeroMafTicks < 3) {
+                                            transientMafDropoutsThisDrive++
+                                            mafGps = if (lastGoodMafGps > 0.5) lastGoodMafGps else 3.5
+                                        } else {
+                                            mafGps = 0.0
+                                            if (reportedFaultsThisDrive.add("SUSTAINED_MAF_DROPOUT")) {
+                                                reportToThor(
+                                                    serverBaseUrl,
+                                                    detectedVin,
+                                                    "DTC Alert: Sustained MAF Sensor Dropout (0.0 g/s for $consecutiveZeroMafTicks consecutive reads at ${rpm.toInt()} RPM)",
+                                                    lastValidFrame,
+                                                    saveToDb = true
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        consecutiveZeroMafTicks = 0
+                                        mafGps = parsedMaf
+                                        if (parsedMaf > 0.2) lastGoodMafGps = parsedMaf
+                                    }
+                                }
+
+                                // TIER 2 (Every tick in AUTO, every 3rd tick in LIVE): PCM Volts (single read), Trims, Timing, Rail, TPS2/APP
+                                if (!isLiveFast || cycle == 0 || cycle % 3 == 0) {
+                                    val vModSync = decodeControlModuleVolts(pollStdPid("0142", if (isLiveFast) 500L else 750L))
+                                    if (vModSync > 5.0) pcmVolts = vModSync
+                                    stft1 = decodeFuelTrimPct(pollStdPid("0106", fastT, cacheMiss = false), "4106")
+                                    ltft1 = decodeFuelTrimPct(pollStdPid("0107", fastT, cacheMiss = false), "4107")
+                                    stft2 = decodeFuelTrimPct(pollStdPid("0108", fastT), "4108")
+                                    ltft2 = decodeFuelTrimPct(pollStdPid("0109", fastT), "4109")
+                                    timingAdv = decodeTimingAdvance(pollStdPid("010E", fastT))
+                                    decodeGdiFuelRailPsiOrNull(pollStdPid("0123", fastT))?.let { railPsi = it }
+                                    decodeSingleByteOrNull(pollStdPid("0147", fastT), "4147")?.let { tps2Pct = round((it * 100.0 / 255.0) * 10.0) / 10.0 }
+                                    decodeSingleByteOrNull(pollStdPid("0149", fastT), "4149")?.let { app1Pct = round((it * 100.0 / 255.0) * 10.0) / 10.0 }
+                                    decodeSingleByteOrNull(pollStdPid("014A", fastT), "414A")?.let { app2Pct = round((it * 100.0 / 255.0) * 10.0) / 10.0 }
+                                    decodeSingleByteOrNull(pollStdPid("014C", fastT), "414C")?.let { cmdThrPct = round((it * 100.0 / 255.0) * 10.0) / 10.0 }
+                                }
+
+                                // TIER 3 (Slow thermal & baro): IAT, Oil, Baro, EVAP
+                                if ((!isLiveFast && cycle % 2 == 0) || (isLiveFast && (cycle == 0 || cycle % 6 == 0))) {
+                                    val iatRaw = pollStdPid("010F", fastT)
+                                    if (hasValidEcuHex(iatRaw, "410F")) iatF = decodeTempF(iatRaw, "410F")
+                                    val oilRaw = pollStdPid("015C", fastT)
+                                    oilTempF = if (hasValidEcuHex(oilRaw, "415C")) decodeTempF(oilRaw, "415C") else coolantF
+                                    val baroKpa = decodeSingleByteOrNull(pollStdPid("0133", fastT), "4133")
+                                    if (baroKpa != null && baroKpa > 50) baroPsi = round((baroKpa * 0.145038) * 10.0) / 10.0
+                                    val evRaw = pollStdPid("012E", fastT)
+                                    if (hasValidEcuHex(evRaw, "412E")) evapPurgePct = decodePctByte(evRaw, "412E")
+                                }
                             } else {
                                 // ECU bus asleep / key OFF: clear stale running values so no fake ground-drop or MAF-at-0-RPM triggers fire
                                 pcmVolts = volts
@@ -611,56 +732,6 @@ object ObdLinkAutoWatchdog {
                                 railPsi = 0.0
                                 evapPurgePct = 0.0
                             }
-                            val stft1 = decodeFuelTrimPct(sendAtCommand(outs, ins, "0106", 900L), "4106")
-                            val ltft1 = decodeFuelTrimPct(sendAtCommand(outs, ins, "0107", 900L), "4107")
-                            val stft2 = decodeFuelTrimPct(sendAtCommand(outs, ins, "0108", 900L), "4108")
-                            val ltft2 = decodeFuelTrimPct(sendAtCommand(outs, ins, "0109", 900L), "4109")
-                            val mapKpa = decodeSingleByteOrNull(sendAtCommand(outs, ins, "010B", 900L), "410B") ?: 0
-
-                            if (cycle % 2 == 0) {
-                                loadPct = decodePctByte(sendAtCommand(outs, ins, "0104", 900L), "4104")
-                                iatF = decodeTempF(sendAtCommand(outs, ins, "010F", 900L), "410F")
-                                val rawMafResp = sendAtCommand(outs, ins, "0110", 900L)
-                                val parsedMaf = decodeMafGpsOrNull(rawMafResp)
-                                if (parsedMaf == null) {
-                                    mafGps = lastGoodMafGps
-                                } else if (parsedMaf <= 0.05 && rpm >= 500.0 && mapKpa >= 20) {
-                                    consecutiveZeroMafTicks++
-                                    if (consecutiveZeroMafTicks < 3) {
-                                        transientMafDropoutsThisDrive++
-                                        mafGps = if (lastGoodMafGps > 0.5) lastGoodMafGps else 3.5
-                                    } else {
-                                        mafGps = 0.0
-                                        if (reportedFaultsThisDrive.add("SUSTAINED_MAF_DROPOUT")) {
-                                            reportToThor(
-                                                serverBaseUrl,
-                                                detectedVin,
-                                                "DTC Alert: Sustained MAF Sensor Dropout (0.0 g/s for $consecutiveZeroMafTicks consecutive reads at ${rpm.toInt()} RPM)",
-                                                lastValidFrame,
-                                                saveToDb = true
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    consecutiveZeroMafTicks = 0
-                                    mafGps = parsedMaf
-                                    if (parsedMaf > 0.2) lastGoodMafGps = parsedMaf
-                                }
-                                tpsPct = decodePctByte(sendAtCommand(outs, ins, "0111", 900L), "4111")
-                                decodeSingleByteOrNull(sendAtCommand(outs, ins, "0147", 700L), "4147")?.let { tps2Pct = round((it * 100.0 / 255.0) * 10.0) / 10.0 }
-                                decodeSingleByteOrNull(sendAtCommand(outs, ins, "0149", 700L), "4149")?.let { app1Pct = round((it * 100.0 / 255.0) * 10.0) / 10.0 }
-                                decodeSingleByteOrNull(sendAtCommand(outs, ins, "014A", 700L), "414A")?.let { app2Pct = round((it * 100.0 / 255.0) * 10.0) / 10.0 }
-                                decodeSingleByteOrNull(sendAtCommand(outs, ins, "014C", 700L), "414C")?.let { cmdThrPct = round((it * 100.0 / 255.0) * 10.0) / 10.0 }
-                                val vMod = decodeControlModuleVolts(sendAtCommand(outs, ins, "0142", 900L))
-                                if (vMod > 5.0) pcmVolts = vMod
-                                timingAdv = decodeTimingAdvance(sendAtCommand(outs, ins, "010E", 900L))
-                                val oilRaw = sendAtCommand(outs, ins, "015C", 900L)
-                                oilTempF = if (hasValidEcuHex(oilRaw, "415C")) decodeTempF(oilRaw, "415C") else coolantF
-                                    val baroKpa = decodeSingleByteOrNull(sendAtCommand(outs, ins, "0133", 900L), "4133")
-                                    if (baroKpa != null && baroKpa > 50) baroPsi = round((baroKpa * 0.145038) * 10.0) / 10.0
-                                    decodeGdiFuelRailPsiOrNull(sendAtCommand(outs, ins, "0123", 750L))?.let { railPsi = it }
-                                    evapPurgePct = decodePctByte(sendAtCommand(outs, ins, "012E", 750L), "412E")
-                                }
                                 if (!isHemiV8 && cycle % 6 == 0 && rpm > 0.0) {
                                     val enh = pollGmEnhancedMode22Safe(outs, ins, unsupportedMode22)
                                     if (enh.transTempF != null) transTempF = enh.transTempF
@@ -828,12 +899,11 @@ object ObdLinkAutoWatchdog {
                                     "WO-197 Pre-Flight Scan (Post-Start Running)"
                                 )
                             } else if (cloudWatchdogMode == "live" || (rpm > 0.0 && cycle % 2 == 0) || (rpm <= 0.0 && cycle % 2 == 0) || samplesCollected <= 2) {
-                                reportToThor(
+                                reportToThorAsync(
                                     serverBaseUrl,
                                     detectedVin,
                                     "LIVE_STREAM_TICK",
-                                    frame,
-                                    saveToDb = false
+                                    frame
                                 )
                             }
 
@@ -952,14 +1022,15 @@ object ObdLinkAutoWatchdog {
                             }
 
                             cycle++
-                            Thread.sleep(if (cloudWatchdogMode == "live" || pendingServerCmd.isNotEmpty()) 500L else if (rpm > 0.0) 1200L else 3000L)
+                            Thread.sleep(if (cloudWatchdogMode == "live" || pendingServerCmd.isNotEmpty()) 150L else if (rpm > 0.0) 1100L else 2800L)
                         }
                     }
                 } catch (e: Exception) {
+                    currentBtState = "SEARCHING"
                     Log.w(TAG, "OBD Watchdog cycle note: ${e.message}")
                     val nowCatchMs = System.currentTimeMillis()
-                    val srchTxt = "SEARCHING — Bluetooth ON, waiting for OBDLink MX+ 19148 (Turn Ignition to KOEO or Start Engine)"
-                    if (srchTxt != lastBtStatusText || (nowCatchMs - lastBtStatusReportMs) >= 45_000L) {
+                    val srchTxt = "SEARCHING — Bluetooth ON, waiting for OBDLink MX+ 19148 (Turn Ignition to KOEO or Start Engine) | Mode: ${cloudWatchdogMode.uppercase()}"
+                    if (srchTxt != lastBtStatusText || (nowCatchMs - lastBtStatusReportMs) >= 35_000L) {
                         lastBtStatusText = srchTxt
                         lastBtStatusReportMs = nowCatchMs
                         reportToThor(serverBaseUrl, "PHONE_OBD_WATCHDOG_PING", "Phone Watchdog Status Ping", srchTxt, saveToDb = false)
@@ -968,8 +1039,8 @@ object ObdLinkAutoWatchdog {
                     try { socket?.close() } catch (_: Exception) {}
                 }
 
-                // WO-227 FinOps: 0 Cloud Run pings when parked/BT disconnected (local Bluetooth check only = $0.00)
-                val idleSleepMs = if (cloudWatchdogMode == "live" || pendingServerCmd.isNotEmpty()) 5_000L else 15_000L
+                // WO-305: Responsive reconnect (2.5s in LIVE, 6s in AUTO)
+                val idleSleepMs = if (cloudWatchdogMode == "live" || pendingServerCmd.isNotEmpty()) 2_500L else 6_000L
                 Thread.sleep(idleSleepMs)
             }
         }
@@ -1232,9 +1303,11 @@ object ObdLinkAutoWatchdog {
             val modParam = if (moduleReportJson.isNotBlank()) {
                 "&module_report=" + URLEncoder.encode(moduleReportJson.take(3600), "UTF-8")
             } else ""
+            val qMode = URLEncoder.encode(cloudWatchdogMode, "UTF-8")
+            val qBt = URLEncoder.encode(currentBtState, "UTF-8")
             val req = Request.Builder()
-                .url("$cleanBase/api/obd-telemetry?vin=$qVin&fault_trigger=$qTrig&live_freeze_frame=$qFrame&save=$saveFlag$modParam")
-                .header("User-Agent", "ThorObdWatchdog/18.3 (Samsung-Note20Ultra)")
+                .url("$cleanBase/api/obd-telemetry?vin=$qVin&fault_trigger=$qTrig&live_freeze_frame=$qFrame&save=$saveFlag&phone_mode=$qMode&bt_state=$qBt$modParam")
+                .header("User-Agent", "ThorObdWatchdog/20.0 (Samsung-Note20Ultra)")
                 .get()
                 .build()
             http.newCall(req).execute().use { resp ->
@@ -1244,6 +1317,22 @@ object ObdLinkAutoWatchdog {
             }
         } catch (e: Exception) {
             Log.w(TAG, "OBD Cloud Telemetry upload error ($faultTrigger): ${e.message}")
+        }
+    }
+
+    private fun reportToThorAsync(
+        serverBaseUrl: String,
+        vinId: String,
+        faultTrigger: String,
+        freezeFrame: String
+    ) {
+        if (!liveUploadInFlight.compareAndSet(false, true)) return
+        liveUploadExecutor.execute {
+            try {
+                reportToThor(serverBaseUrl, vinId, faultTrigger, freezeFrame, saveToDb = false)
+            } finally {
+                liveUploadInFlight.set(false)
+            }
         }
     }
 
