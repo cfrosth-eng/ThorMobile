@@ -5,7 +5,9 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
 import android.os.Build
+import android.provider.Settings
 import android.os.Handler
 import android.os.Looper
 import android.telephony.CellInfo
@@ -19,6 +21,7 @@ import androidx.annotation.RequiresApi
 import org.json.JSONObject
 
 class NetworkSentinel(context: Context) {
+    private val secAppContext: Context = context.applicationContext
 
     data class SignalSnapshot(
         val connected: Boolean = false,
@@ -62,6 +65,9 @@ class NetworkSentinel(context: Context) {
             if (dbm in -150..-30) put("dbm", dbm) else put("dbm", JSONObject.NULL)
             put("level", level)
             put("state", state)
+            put("wifi_insecure", latestWifiInsecure)
+            put("wifi_security", latestWifiSecurityLabel)
+            put("private_dns_mode", latestPrivateDnsMode)
             put("updated_at_ms", updatedAtMs)
         }
     }
@@ -75,6 +81,12 @@ class NetworkSentinel(context: Context) {
         @Volatile
         var latestSnapshot: SignalSnapshot = SignalSnapshot()
             private set
+
+        // WO-309: Zero-Trust Mobile Wi-Fi Security & Private DNS Posture
+        @Volatile var latestWifiInsecure: Boolean = false
+        @Volatile var latestWifiSecurityLabel: String = ""
+        @Volatile var latestPrivateDnsMode: String = ""
+        @Volatile private var lastInsecureWifiAlertMs: Long = 0L
 
         fun refreshOneShotSnapshot(context: Context): SignalSnapshot {
             return try {
@@ -200,10 +212,73 @@ class NetworkSentinel(context: Context) {
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "ETHERNET"
             else -> "NONE"
         }
+        inspectMobileNetworkSecurity(caps)
         publishSnapshot(triggerLostCheck = wasConnected && !isConnected)
         if (!wasConnected && isConnected) {
             Log.i(TAG, "Connection Established (${latestSnapshot.shortBadge()}). Dead zone exited.")
             mainHandler.post { onConnectionRestored?.invoke() }
+        }
+    }
+
+    private fun inspectMobileNetworkSecurity(caps: NetworkCapabilities?) {
+        try {
+            val dnsMode = try {
+                Settings.Global.getString(secAppContext.contentResolver, "private_dns_mode") ?: "opportunistic"
+            } catch (_: Exception) { "unknown" }
+            val dnsHost = try {
+                Settings.Global.getString(secAppContext.contentResolver, "private_dns_specifier") ?: ""
+            } catch (_: Exception) { "" }
+            latestPrivateDnsMode = if (dnsMode == "hostname" && dnsHost.isNotBlank()) "hostname:$dnsHost" else dnsMode
+
+            if (activeTransport != "WIFI") {
+                latestWifiInsecure = false
+                latestWifiSecurityLabel = ""
+                return
+            }
+
+            var insecure = false
+            var secLabel = "WIFI"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val wifiInfo = caps?.transportInfo as? WifiInfo
+                if (wifiInfo != null) {
+                    when (wifiInfo.currentSecurityType) {
+                        WifiInfo.SECURITY_TYPE_OPEN -> {
+                            insecure = true
+                            secLabel = "OPEN (Unencrypted)"
+                        }
+                        WifiInfo.SECURITY_TYPE_WEP -> {
+                            insecure = true
+                            secLabel = "WEP (Weak)"
+                        }
+                        WifiInfo.SECURITY_TYPE_PSK -> secLabel = "WPA2-PSK"
+                        WifiInfo.SECURITY_TYPE_EAP -> secLabel = "WPA2/3-Enterprise"
+                        WifiInfo.SECURITY_TYPE_SAE -> secLabel = "WPA3-SAE"
+                        WifiInfo.SECURITY_TYPE_OWE -> secLabel = "Enhanced Open (OWE)"
+                        else -> secLabel = "Encrypted Wi-Fi"
+                    }
+                }
+            }
+            latestWifiInsecure = insecure
+            latestWifiSecurityLabel = secLabel
+
+            val nowMs = System.currentTimeMillis()
+            if (insecure && (nowMs - lastInsecureWifiAlertMs) >= 30L * 60L * 1000L) {
+                lastInsecureWifiAlertMs = nowMs
+                Log.w(TAG, "WO-309 Open/Weak Wi-Fi detected: $secLabel (PrivateDNS=$latestPrivateDnsMode)")
+                mainHandler.post {
+                    try {
+                        VikingPopupOverlayManager.showRavenCard(
+                            context = secAppContext,
+                            serverBaseUrl = "https://" + "api.thegodofthunder.com",
+                            title = "[ASGARD MOBILE] Unencrypted Public Wi-Fi",
+                            message = "Your Note 20 Ultra joined an unencrypted $secLabel network (Private DNS: $latestPrivateDnsMode). Switch to 5G or enable Tailscale before accessing sensitive accounts.",
+                            linksJson = null
+                        )
+                    } catch (_: Exception) {}
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "WO-309 mobile security check note: ${e.message}")
         }
     }
 
