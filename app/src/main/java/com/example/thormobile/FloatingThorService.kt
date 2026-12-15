@@ -333,6 +333,8 @@ class FloatingThorService : Service() {
 
     @Volatile private var isPlayingAudio = false
     @Volatile private var playbackBusy = false
+    @Volatile private var serverSpeechInFlight = false
+    @Volatile private var serverSpeechInFlightSinceMs = 0L
     @Volatile private var currentPlaybackRms: Double = 0.0
     @Volatile private var lastPlaybackTime = 0L
     @Volatile private var totalFramesWritten: Long = 0L
@@ -1733,8 +1735,15 @@ class FloatingThorService : Service() {
                     lastPlaybackTime = SystemClock.elapsedRealtime()
                     return
                 }
+                if (json.optString("action") == "speech_complete") {
+                    serverSpeechInFlight = false
+                    lastPlaybackTime = SystemClock.elapsedRealtime()
+                    return
+                }
                 if (json.optString("action") == "voice_turn_envelope") {
                     awaitingThorReply = false
+                    serverSpeechInFlight = true
+                    serverSpeechInFlightSinceMs = SystemClock.elapsedRealtime()
                     scheduleVoiceTurnClosedLoopCheck(
                             ws = ws,
                             sessionAtStart = sessionId,
@@ -2045,7 +2054,8 @@ class FloatingThorService : Service() {
 
                 // WO-255 STORAGE AUTO-PURGE GUARD (fixed: filter valid items BEFORE transmitting)
                 val nowMs = System.currentTimeMillis()
-                val cutoffMs = nowMs - (24L * 3600L * 1000L)
+                // WO-308: 15-minute dead-zone outbox TTL prevents 2-hour-old ghost wakeword replays
+                val cutoffMs = nowMs - (15L * 60L * 1000L)
                 val keepList = if (pending.size > 20) {
                     for (oldItem in pending.dropLast(20)) {
                         try { db.outboxDao().deleteAudio(oldItem) } catch (_: Exception) {}
@@ -2057,7 +2067,7 @@ class FloatingThorService : Service() {
 
                 val validToSend = ArrayList<OutboxAudio>()
                 for (item in keepList) {
-                    if (item.timestamp < cutoffMs || item.audioData.size < 3200) {
+                    if (item.timestamp < cutoffMs || item.audioData.size < 9600) {
                         try { db.outboxDao().deleteAudio(item) } catch (_: Exception) {}
                     } else {
                         validToSend.add(item)
@@ -2371,15 +2381,15 @@ class FloatingThorService : Service() {
                         localNoiseFloorRms = (0.92 * localNoiseFloorRms) + (0.08 * kotlin.math.min(vocalRms, 320.0))
                         ambientCabinNoiseRms = (0.90 * ambientCabinNoiseRms) + (0.10 * kotlin.math.min(vocalRms, 1200.0))
                     }
-                    // Hard 480KB (15s) cap on currentTurnPcm in RAM; auto-wiped the moment turn finishes
-                    if (turnSpeechDetected && currentTurnPcm.size() < 480000) {
+                    // WO-308: Raised to 3.84MB (120s) for uninterrupted storytelling; auto-wiped when turn finishes
+                    if (turnSpeechDetected && currentTurnPcm.size() < 3_840_000) {
                         currentTurnPcm.write(pcmCopy, 0, pcmCopy.size)
                     }
                     val turnBytes = currentTurnPcm.size()
                     val requiredSilenceMs = when {
                         turnBytes < 22400 -> 1350L
-                        turnBytes <= 96000 -> 1700L
-                        else -> 1700L
+                        turnBytes <= 160000 -> 1850L
+                        else -> 2400L
                     }
                     if (turnSpeechDetected && (nowMs - turnLastVoiceMs) >= requiredSilenceMs && turnBytes >= 9600) {
                         if (target != null && !socketDroppedDuringTurn) {
@@ -2619,8 +2629,11 @@ class FloatingThorService : Service() {
                     val chunk = playbackQueue.poll(20, TimeUnit.MILLISECONDS)
                     if (chunk == null) {
                         val remSpeechMs = remainingHardwareSpeechMs()
-                        val sinceWriteMs = SystemClock.elapsedRealtime() - lastRealSpeechWriteMs
-                        if (lastRealSpeechWriteMs > 0L && sinceWriteMs < 320L) {
+                        val nowPollMs = SystemClock.elapsedRealtime()
+                        val sinceWriteMs = nowPollMs - lastRealSpeechWriteMs
+                        val inFlightFresh = serverSpeechInFlight && (nowPollMs - serverSpeechInFlightSinceMs < 90_000L)
+                        // WO-308: Never inject silence or reset prebuffer between live clauses while server is streaming!
+                        if (lastRealSpeechWriteMs > 0L && (sinceWriteMs < 480L || (inFlightFresh && sinceWriteMs < 2200L))) {
                             if (remSpeechMs <= 0L && playbackQueue.isEmpty()) {
                                 currentPlaybackRms = 0.0
                             }
@@ -2629,7 +2642,13 @@ class FloatingThorService : Service() {
                         if (playbackQueue.isEmpty() && remSpeechMs <= 0L) {
                             playbackBusy = false
                             currentPlaybackRms = 0.0
-                            awaitingUtterancePrebuffer = true
+                            if (!inFlightFresh) {
+                                awaitingUtterancePrebuffer = true
+                            }
+                        }
+                        // Only feed keepalive silence when hardware buffer is nearly drained (prevents queued dead-air lag)
+                        if (remSpeechMs > 40L || inFlightFresh) {
+                            continue
                         }
                         val sw = try { track.write(silenceKeepAlive, 0, silenceKeepAlive.size) } catch (_: Exception) { 0 }
                         if (sw > 0) {
@@ -2651,7 +2670,7 @@ class FloatingThorService : Service() {
                     }
 
                     if (awaitingUtterancePrebuffer && remainingHardwareSpeechMs() <= 0L) {
-                        val adaptiveWaitMs = (125L + (cellularJitterEwmaMs * 0.65).toLong()).coerceIn(125L, 245L)
+                        val adaptiveWaitMs = (90L + (cellularJitterEwmaMs * 0.45).toLong()).coerceIn(90L, 175L)
                         val waitStart = SystemClock.elapsedRealtime()
                         while ((SystemClock.elapsedRealtime() - waitStart) < adaptiveWaitMs &&
                             chunk.generation == flushGeneration.get()
@@ -2659,10 +2678,10 @@ class FloatingThorService : Service() {
                             var bufferedBytes = chunk.data.size
                             for (qChunk in playbackQueue) {
                                 bufferedBytes += qChunk.data.size
-                                if (bufferedBytes >= 23040) break
+                                if (bufferedBytes >= 19200) break
                             }
-                            if (bufferedBytes >= 23040) break
-                            Thread.sleep(12L)
+                            if (bufferedBytes >= 19200) break
+                            Thread.sleep(10L)
                         }
                         awaitingUtterancePrebuffer = false
                     }
@@ -2778,6 +2797,7 @@ class FloatingThorService : Service() {
         flushGeneration.incrementAndGet()
         playbackQueue.clear()
         playbackBusy = false
+        serverSpeechInFlight = false
         currentPlaybackRms = 0.0
         speechEnvRing.fill(0f)
         bargeRecordingActive = false
