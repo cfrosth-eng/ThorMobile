@@ -364,12 +364,32 @@ class MainActivity : AppCompatActivity() {
         ) {
             openInBrowser("$CLOUD_URL/digest?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
         }
-        val tvNewsSpacer = View(this).apply {
-            visibility = View.INVISIBLE
-            isClickable = false
-            isFocusable = false
+        // WO-321: Dedicated Thor Music Hybrid App Orb (pixel-matched beside Asgard 360)
+        val (musicCard, musicRefs) = buildClassicOrbTile(
+            label = "Thor Music",
+            iconRes = R.drawable.orb_classic_orchid,
+            accentHex = "#C084FC",
+            initialStatus = "VAULT",
+        ) {
+            openInBrowser("$CLOUD_URL/music?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
         }
-        orbGrid.addView(buildTwoColRow(tvNewsCard, tvNewsSpacer))
+        orbGrid.addView(buildTwoColRow(tvNewsCard, musicCard))
+
+        kotlin.concurrent.thread(start = true, isDaemon = true) {
+            try {
+                val conn = java.net.URL("$CLOUD_URL/api/music?action=status&key=$SOVEREIGN_TOKEN").openConnection() as java.net.HttpURLConnection
+                conn.connectTimeout = 5000
+                conn.readTimeout = 6000
+                if (conn.responseCode == 200) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val j = org.json.JSONObject(body)
+                    val cnt = j.optInt("track_count", 0)
+                    runOnUiThread {
+                        musicRefs.statusPill.text = if (cnt > 0) "$cnt TRACKS" else "MUSIC"
+                    }
+                }
+            } catch (_: Exception) {}
+        }
 
         // Live badge refresh for Thor 360s TV News broadcast status
         kotlin.concurrent.thread(start = true, isDaemon = true) {
