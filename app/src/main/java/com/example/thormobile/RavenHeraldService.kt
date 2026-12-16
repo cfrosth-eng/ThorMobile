@@ -10,7 +10,17 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
 
 /**
  * WO-139: Lightweight, zero-mic Raven Herald background sentinel.
@@ -41,6 +51,8 @@ class RavenHeraldService : Service() {
     }
 
     private var networkSentinel: NetworkSentinel? = null
+    private var fusedGpsClient: FusedLocationProviderClient? = null
+    private var gpsCallback: LocationCallback? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -71,19 +83,72 @@ class RavenHeraldService : Service() {
         if (ns.isConnected) {
             RavenCenterActivity.flushOfflineQueueInBackground(this)
         }
-        Log.i(TAG, "Silent Raven Herald active (0% mic, Ravens + Offline Outbox Auto-Flush active 24/7).")
+        startBackgroundGpsSync()
+        Log.i(TAG, "Silent Raven Herald active (0% mic, Ravens + 24/7 GPS Sync + Offline Outbox Auto-Flush).")
     }
 
     override fun onDestroy() {
         try { networkSentinel?.stopMonitoring() } catch (_: Exception) {}
         networkSentinel = null
+        try { gpsCallback?.let { fusedGpsClient?.removeLocationUpdates(it) } } catch (_: Exception) {}
+        gpsCallback = null
+        fusedGpsClient = null
         super.onDestroy()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         VikingPopupOverlayManager.start(this, SERVER_URL)
         ObdLinkAutoWatchdog.startAutonomousWatchdog(SERVER_URL)
+        pushSingleFreshGpsFix(force = true)
         return START_STICKY
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun pushSingleFreshGpsFix(force: Boolean = false) {
+        if (!hasLocationPermission()) return
+        try {
+            val client = fusedGpsClient ?: LocationServices.getFusedLocationProviderClient(this).also { fusedGpsClient = it }
+            client.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, null)
+                .addOnSuccessListener { loc ->
+                    if (loc != null) {
+                        VikingPopupOverlayManager.pushLiveGpsAsync(loc.latitude, loc.longitude, force = force)
+                        Log.i(TAG, "Pushed live GPS fix to Sovereign VPS: ${loc.latitude}, ${loc.longitude}")
+                    } else {
+                        client.lastLocation.addOnSuccessListener { last ->
+                            if (last != null) VikingPopupOverlayManager.pushLiveGpsAsync(last.latitude, last.longitude, force = force)
+                        }
+                    }
+                }
+        } catch (e: Exception) {
+            Log.w(TAG, "GPS single fix note: ${e.message}")
+        }
+    }
+
+    private fun startBackgroundGpsSync() {
+        if (!hasLocationPermission()) return
+        try {
+            val client = LocationServices.getFusedLocationProviderClient(this)
+            fusedGpsClient = client
+            val cb = object : LocationCallback() {
+                override fun onLocationResult(result: LocationResult) {
+                    val loc = result.lastLocation ?: return
+                    VikingPopupOverlayManager.pushLiveGpsAsync(loc.latitude, loc.longitude)
+                }
+            }
+            gpsCallback = cb
+            val req = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 600_000L)
+                .setMinUpdateIntervalMillis(300_000L)
+                .setMinUpdateDistanceMeters(300f)
+                .build()
+            client.requestLocationUpdates(req, cb, Looper.getMainLooper())
+            pushSingleFreshGpsFix(force = true)
+        } catch (e: Exception) {
+            Log.w(TAG, "Background GPS sync note: ${e.message}")
+        }
     }
 
     private fun createSilentChannel() {
