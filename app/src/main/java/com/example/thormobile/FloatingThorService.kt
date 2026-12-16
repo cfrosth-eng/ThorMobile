@@ -54,6 +54,7 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -579,6 +580,7 @@ class FloatingThorService : Service() {
                     lastKnownLon = lon
                     lastKnownSpeedMph = spdMph
                     lastKnownHeading = hdg
+                    VikingPopupOverlayManager.pushLiveGpsAsync(lat, lon)
                     val sigNow = networkSentinel.currentSnapshot()
                     val payload = org.json.JSONObject()
                         .put("type", "gps_update")
@@ -615,6 +617,7 @@ class FloatingThorService : Service() {
                 if (loc != null) {
                     lastKnownLat = loc.latitude
                     lastKnownLon = loc.longitude
+                    VikingPopupOverlayManager.pushLiveGpsAsync(loc.latitude, loc.longitude, force = true)
                 }
             }
         }
@@ -1547,10 +1550,37 @@ class FloatingThorService : Service() {
             cleanUrl = "https://www.youtube.com/watch?v=${ytVideoId.trim()}"
         }
         if (cleanUrl.isEmpty()) return
-        if (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
+        val isNavUri = cleanUrl.startsWith("google.navigation:", ignoreCase = true) ||
+            cleanUrl.contains("maps.google.", ignoreCase = true) ||
+            cleanUrl.contains("google.com/maps", ignoreCase = true)
+        if (!isNavUri && !cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
             cleanUrl = "https://$cleanUrl"
         }
         mainHandler.post {
+            if (isNavUri) {
+                try {
+                    val uriObj = android.net.Uri.parse(cleanUrl)
+                    val navUri = if (cleanUrl.startsWith("google.navigation:", ignoreCase = true)) {
+                        uriObj
+                    } else {
+                        val destParam = uriObj.getQueryParameter("daddr")
+                            ?: uriObj.getQueryParameter("destination")
+                            ?: uriObj.getQueryParameter("q")
+                        if (!destParam.isNullOrBlank()) {
+                            android.net.Uri.parse("google.navigation:q=" + android.net.Uri.encode(destParam))
+                        } else {
+                            uriObj
+                        }
+                    }
+                    val mapIntent = Intent(Intent.ACTION_VIEW, navUri).apply {
+                        setPackage("com.google.android.apps.maps")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(mapIntent)
+                    Log.i("ThorBridge", "Launched native Google Maps navigation: $navUri")
+                    return@post
+                } catch (_: Exception) {}
+            }
             val isYt = ytVideoId.isNotBlank() ||
                 cleanUrl.contains("youtube.com", ignoreCase = true) ||
                 cleanUrl.contains("youtu.be", ignoreCase = true)
@@ -1607,6 +1637,50 @@ class FloatingThorService : Service() {
                     } catch (e: Exception) {
                         Log.e(TAG_WS, "Failed to send initial gps_update on connect", e)
                     }
+                }
+            }
+            // WO-313: Force an immediate fresh high-accuracy GPS ping on wake/connect so thor-api always has live location
+            if (ContextCompat.checkSelfPermission(this@FloatingThorService, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(this@FloatingThorService, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                try {
+                    val cts = CancellationTokenSource()
+                    fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
+                        .addOnSuccessListener { freshLoc ->
+                            if (freshLoc != null) {
+                                val fLat = freshLoc.latitude
+                                val fLon = freshLoc.longitude
+                                val fSpd = if (freshLoc.hasSpeed()) (freshLoc.speed * 2.2369363) else 0.0
+                                val fHdg = if (freshLoc.hasBearing()) freshLoc.bearing.toDouble() else 0.0
+                                lastKnownLat = fLat
+                                lastKnownLon = fLon
+                                lastKnownSpeedMph = fSpd
+                                lastKnownHeading = fHdg
+                                val sigFresh = networkSentinel.currentSnapshot()
+                                val freshPayload = org.json.JSONObject()
+                                    .put("type", "gps_update")
+                                    .put("lat", fLat)
+                                    .put("lon", fLon)
+                                    .put("speed_mph", Math.round(fSpd * 10.0) / 10.0)
+                                    .put("heading", Math.round(fHdg))
+                                    .put("signal_state", sigFresh.state)
+                                    .put("network_type", sigFresh.networkType)
+                                    .put("signal_transport", sigFresh.transport)
+                                    .put("signal_level", sigFresh.level)
+                                    .apply { if (sigFresh.dbm in -150..-30) put("signal_dbm", sigFresh.dbm) }
+                                    .toString()
+                                synchronized(lock) {
+                                    if (socketReady && webSocket === ws) {
+                                        try {
+                                            ws.send(freshPayload)
+                                        } catch (e: Exception) {
+                                            Log.e(TAG_WS, "Failed to send fresh wake gps_update", e)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                } catch (e: Exception) {
+                    Log.w(TAG_WS, "Immediate wake GPS probe skipped: ${e.message}")
                 }
             }
             try {

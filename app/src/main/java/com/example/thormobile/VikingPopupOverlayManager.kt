@@ -128,6 +128,30 @@ object VikingPopupOverlayManager {
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
 
+    @Volatile private var lastGpsHttpMs: Long = 0L
+    @Volatile private var lastGpsHttpLat: Double = Double.NaN
+    @Volatile private var lastGpsHttpLon: Double = Double.NaN
+
+    /** WO-323: Keeps Sovereign VPS GPS fresh over HTTPS even when voice WebSocket is idle (5-min or >300m throttle). */
+    fun pushLiveGpsAsync(lat: Double, lon: Double, force: Boolean = false) {
+        if (!lat.isFinite() || !lon.isFinite() || (lat == 0.0 && lon == 0.0)) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val movedDeg = if (lastGpsHttpLat.isNaN() || lastGpsHttpLon.isNaN()) 99.0
+            else kotlin.math.hypot(lat - lastGpsHttpLat, lon - lastGpsHttpLon)
+        if (!force && (now - lastGpsHttpMs) < 300_000L && movedDeg < 0.003) return
+        lastGpsHttpMs = now
+        lastGpsHttpLat = lat
+        lastGpsHttpLon = lon
+        try {
+            val url = "https://api.thegodofthunder.com/api/gps-update?lat=$lat&lon=$lon"
+            val req = okhttp3.Request.Builder().url(url).get().build()
+            http.newCall(req).enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {}
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) { response.close() }
+            })
+        } catch (_: Exception) {}
+    }
+
     /**
      * WO-145: 4 Independent Random Sky Lightning Bolt Channels.
      * Each bolt fork across the stormy sky schedules its own random strike interval, duration,
