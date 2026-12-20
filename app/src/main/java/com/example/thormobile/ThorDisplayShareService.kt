@@ -153,7 +153,10 @@ class ThorDisplayShareService : Service() {
                 return
             }
             try {
-                val req = Request.Builder().url(LEDGER_WS_URL).build()
+                val req = Request.Builder()
+                    .url(LEDGER_WS_URL)
+                    .addHeader("X-Thor-Key", FloatingThorService.getCloudAuthToken())
+                    .build()
                 quickWsClient.newWebSocket(req, object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         webSocket.send(jsonPayload)

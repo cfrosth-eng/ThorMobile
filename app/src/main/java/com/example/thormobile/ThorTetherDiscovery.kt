@@ -25,18 +25,18 @@ object ThorTetherDiscovery {
     @Volatile private var cachedAtMs: Long = 0L
 
     fun discoverLaptopTetherUrl(token: String, timeoutMs: Int = 350): String? {
-        // 1. Instant USB tether check (adb reverse tcp:8766 tcp:8766)
+        // 1. Instant USB tether check (adb reverse tcp:8766 tcp:8766) — auth sent via X-Thor-Token header, never query string
         if (isTcpReachable("127.0.0.1", DEFAULT_WS_PORT, 95)) {
             Log.i(TAG, "Tier-2 Laptop Tether detected on USB loopback 127.0.0.1:$DEFAULT_WS_PORT")
-            return "ws://127.0.0.1:$DEFAULT_WS_PORT/?key=$token"
+            return "ws://127.0.0.1:$DEFAULT_WS_PORT/"
         }
 
-        // 2. Fast re-verify cached Hotspot/LAN laptop IP (15s TTL)
+        // 2. Fast re-verify cached Hotspot/LAN laptop IP (15s TTL) — private/loopback only, no query key
         val now = System.currentTimeMillis()
         val prevHost = cachedHost
-        if (prevHost != null && (now - cachedAtMs) < 15_000L) {
+        if (prevHost != null && (now - cachedAtMs) < 15_000L && isPrivateOrLoopbackHost(prevHost)) {
             if (isTcpReachable(prevHost, cachedPort, 120)) {
-                return "ws://$prevHost:$cachedPort/?key=$token"
+                return "ws://$prevHost:$cachedPort/"
             }
         }
 
@@ -75,12 +75,18 @@ object ThorTetherDiscovery {
             if (msg.startsWith("THOR_TETHER_READY:")) {
                 val parts = msg.split(":")
                 val port = parts.getOrNull(1)?.toIntOrNull() ?: DEFAULT_WS_PORT
-                val host = resp.address.hostAddress ?: return null
+                val addr = resp.address ?: return null
+                // WO-345: Block rogue public-IP UDP tether responses; never transmit master token in query string.
+                if (!addr.isLoopbackAddress && !addr.isSiteLocalAddress) {
+                    Log.w(TAG, "Rejected non-private UDP tether responder: ${addr.hostAddress}")
+                    return null
+                }
+                val host = addr.hostAddress ?: return null
                 cachedHost = host
                 cachedPort = port
                 cachedAtMs = System.currentTimeMillis()
                 Log.i(TAG, "Tier-2 Laptop Tether discovered over Hotspot/LAN at $host:$port")
-                return "ws://$host:$port/?key=$token"
+                return "ws://$host:$port/"
             }
         } catch (_: Exception) {
             // Expected timeout when laptop is not nearby — fall straight through to Tier 1 standalone
@@ -88,6 +94,15 @@ object ThorTetherDiscovery {
             try { sock?.close() } catch (_: Exception) {}
         }
         return null
+    }
+
+    private fun isPrivateOrLoopbackHost(host: String): Boolean {
+        return try {
+            val a = InetAddress.getByName(host)
+            a.isLoopbackAddress || a.isSiteLocalAddress
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun isTcpReachable(host: String, port: Int, timeoutMs: Int): Boolean {

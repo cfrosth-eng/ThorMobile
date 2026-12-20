@@ -72,7 +72,8 @@ object ObdGmEnhancedScanner {
         CanModuleSpec("IPC",   "Instrument Panel Cluster",       "SW_CAN", "24C", "64C"),
         CanModuleSpec("PDM",   "Passenger Door Module",          "SW_CAN", "24D", "64D"),
         CanModuleSpec("AMP",   "Audio Amplifier / Chime",        "SW_CAN", "24F", "64F"),
-        CanModuleSpec("SODL",  "Side Obstacle Detection (Blind Spot)", "SW_CAN", "24E", "64E")
+        CanModuleSpec("SODL",  "Side Obstacle Detection Left (Blind Spot)", "SW_CAN", "24E", "64E")
+        // WO-334 Note: Do not guess SODR (U0233) CAN header — verify on real 2015 Impala SW-CAN/Object Bus under WO-333.
     )
 
     // Chrysler CAN (2012 Ram 1500 5.7L Hemi — CAN-C 500k + CAN-IHS 125k)
@@ -416,9 +417,16 @@ object ObdGmEnhancedScanner {
         }
 
         val seenHvacFound = BooleanArray(1) { false }
+        var scanAbortedReason = ""
         try {
             // Query STN firmware / adapter identity once
             val sti = sendAt(outs, ins, "STI", 500L)
+            val stiUp = sti.uppercase()
+            if (stiUp.contains("STOPPED") || stiUp.contains("UNABLE") || stiUp.contains("CAN ERROR")) {
+                scanAbortedReason = "ADAPTER_${stiUp.trim().take(24)}"
+                report.put("scan_aborted", true)
+                report.put("abort_reason", scanAbortedReason)
+            }
             report.put("adapter_fw", sti.ifBlank { "OBDLink MX+" })
             report.put("scan_type", if (hvacOnly) "HVAC_SWCAN_SCAN" else "ALL_MODULES_SCAN")
             report.put("platform", if (isHemiV8) "CHRYSLER_RAM_CAN" else "GM_GLOBAL_A_HS_SW_CAN")
@@ -478,7 +486,20 @@ object ObdGmEnhancedScanner {
         if (hvacObj.has("blower_cmd_pct")) hvacBits.add("Blower:${hvacObj.getDouble("blower_cmd_pct")}%")
         if (hvacObj.has("ac_high_psi")) hvacBits.add("ACPsi:${hvacObj.getDouble("ac_high_psi")}PSI")
 
-        val faultDigest = if (allFaults.isEmpty()) "0 Module Faults" else "Faults(${allFaults.size}): ${allFaults.take(10).joinToString(", ")}"
+        // WO-334: Never report "0 Module Faults" if adapter returned STOPPED or 0 modules responded!
+        val scanIncomplete = scanAbortedReason.isNotEmpty() || respondingCount == 0
+        if (scanIncomplete) {
+            report.put("scan_aborted", true)
+            if (scanAbortedReason.isEmpty()) scanAbortedReason = "NO_MODULES_RESPONDED"
+            report.put("abort_reason", scanAbortedReason)
+        }
+        val faultDigest = if (scanIncomplete) {
+            "INCOMPLETE / ABORTED ($scanAbortedReason — check KOEO & BT link)"
+        } else if (allFaults.isEmpty()) {
+            "0 Module Faults"
+        } else {
+            "Faults(${allFaults.size}): ${allFaults.take(10).joinToString(", ")}"
+        }
         val scanLabel = if (hvacOnly) "GM SW-CAN HVAC Scan" else "All-Module Multi-Bus Scan"
         val summary = "$scanLabel — $respondingCount Modules Online | $faultDigest" +
             (if (hvacBits.isNotEmpty()) " | HVAC[${hvacBits.joinToString(" ")}]" else "")

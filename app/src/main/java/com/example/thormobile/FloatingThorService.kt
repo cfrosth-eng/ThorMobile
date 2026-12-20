@@ -109,6 +109,8 @@ class FloatingThorService : Service() {
         private const val BRIDGE_URL = "wss://api.thegodofthunder.com"
         private const val TETHER_AUTH_TOKEN = "9d943a8005992357c7d6ca29278e803b80521c4d0d703e1ad74fb141ac050d19"
         // Single-Cloud Architecture (V25.2): Direct connection to primary thor-api only
+        // WO-345: Expose token helper to sibling com.example.thormobile services (zero duplicate literals)
+        internal fun getCloudAuthToken(): String = TETHER_AUTH_TOKEN
         private const val END_SESSION_TEXT = "END_SESSION"
         private const val END_DRAIN_MAX_MS = 28_000L
         private const val END_DRAIN_TAIL_MS = 850L
@@ -384,6 +386,7 @@ class FloatingThorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        ObdLinkAutoWatchdog.attachContext(this)
         ObdLinkAutoWatchdog.startAutonomousWatchdog("https://" + "api.thegodofthunder.com")
         VikingPopupOverlayManager.start(this, "https://" + "api.thegodofthunder.com")
         RavenHeraldService.ensureRunning(this)
@@ -431,12 +434,15 @@ class FloatingThorService : Service() {
         networkSentinel.onSignalChanged = { snap ->
             val nowMs = SystemClock.elapsedRealtime()
             val key = "${snap.state}|${snap.networkType}|${snap.level}|${if (snap.dbm in -150..-30) snap.dbm / 6 else 0}"
-            if (key != lastSignalPushKey && (nowMs - lastSignalPushMs) >= 8000L) {
+            if ((key != lastSignalPushKey && (nowMs - lastSignalPushMs) >= 8000L) || (nowMs - lastSignalPushMs) >= 20000L) {
                 lastSignalPushKey = key
                 lastSignalPushMs = nowMs
+                NetworkSentinel.latestJitterMs = cellularJitterEwmaMs
                 synchronized(lock) {
                     if (socketReady && webSocket != null) {
-                        try { webSocket?.send(snap.toTelemetryJson().toString()) } catch (_: Exception) {}
+                        try { webSocket?.send(snap.toTelemetryJson().toString()) } catch (_: Exception) {
+                            NetworkSentinel.latestSendFailures += 1
+                        }
                     }
                 }
             }
@@ -1460,6 +1466,7 @@ class FloatingThorService : Service() {
             val targetUrl = BRIDGE_URL
             val request = Request.Builder()
                 .url(targetUrl)
+                .addHeader("X-Thor-Key", TETHER_AUTH_TOKEN)
                 .addHeader("ngrok-skip-browser-warning", "true")
                 .build()
             webSocket = okHttpClient.newWebSocket(request, BridgeListener(id))
@@ -2012,6 +2019,7 @@ class FloatingThorService : Service() {
                     if (gapMs in 15L..950L) {
                         val dev = kotlin.math.abs(gapMs.toDouble() - 260.0)
                         cellularJitterEwmaMs = (0.78 * cellularJitterEwmaMs + 0.22 * dev).coerceIn(15.0, 260.0)
+                        NetworkSentinel.latestJitterMs = cellularJitterEwmaMs
                     }
                 }
                 playbackQueue.add(PcmChunk(flushGeneration.get(), bytes.toByteArray()))

@@ -43,8 +43,9 @@
     </queries>
 
     <application
-        android:usesCleartextTraffic="true"
-        android:allowBackup="true"
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:allowBackup="false"
         android:resizeableActivity="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -97,7 +98,7 @@
 
         <service
             android:name=".FloatingThorService"
-            android:exported="true"
+            android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="microphone|location" />
 
@@ -142,7 +143,7 @@
         <activity
             android:name=".ThorScreensaverActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
-            android:exported="true"
+            android:exported="false"
             android:label="Thor Mjolnir Screensaver"
             android:screenOrientation="fullSensor"
             android:theme="@style/Theme.AppCompat.NoActionBar" />

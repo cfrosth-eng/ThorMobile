@@ -78,6 +78,7 @@ class MainActivity : AppCompatActivity() {
 
         requestNeededPermissions()
         ThorFlashlightAndLensService.ensureTorchListener(this)
+        ObdLinkAutoWatchdog.attachContext(this)
         ObdLinkAutoWatchdog.startAutonomousWatchdog(CLOUD_URL)
         VikingPopupOverlayManager.start(this, CLOUD_URL)
         RavenHeraldService.ensureRunning(this)
@@ -364,14 +365,14 @@ class MainActivity : AppCompatActivity() {
         ) {
             openInBrowser("$CLOUD_URL/digest?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
         }
-        // WO-321: Dedicated Thor Music Hybrid App Orb (pixel-matched beside Asgard 360)
+        // WO-321 + WO-336: Dedicated Jukeboxi Classic Sound & Universal Tuner Orb
         val (musicCard, musicRefs) = buildClassicOrbTile(
-            label = "Thor Music",
+            label = "Jukeboxi",
             iconRes = R.drawable.orb_classic_orchid,
-            accentHex = "#C084FC",
-            initialStatus = "VAULT",
+            accentHex = "#F59E0B",
+            initialStatus = "TUNER",
         ) {
-            openInBrowser("$CLOUD_URL/music?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+            openInBrowser("$CLOUD_URL/jukeboxi?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
         }
         orbGrid.addView(buildTwoColRow(tvNewsCard, musicCard))
 

@@ -31,6 +31,12 @@ class NetworkSentinel(context: Context) {
         val dbm: Int = Int.MIN_VALUE,
         val level: Int = -1,
         val state: String = "DEAD_ZONE",
+        val rsrq: Int? = null,
+        val sinr: Int? = null,
+        val wifiRssi: Int? = null,
+        val downKbps: Int = 0,
+        val upKbps: Int = 0,
+        val notMetered: Boolean = false,
         val updatedAtMs: Long = 0L,
     ) {
         fun shortBadge(): String = when {
@@ -65,6 +71,15 @@ class NetworkSentinel(context: Context) {
             if (dbm in -150..-30) put("dbm", dbm) else put("dbm", JSONObject.NULL)
             put("level", level)
             put("state", state)
+            if (rsrq != null) put("rsrq", rsrq)
+            if (sinr != null) put("sinr", sinr)
+            if (wifiRssi != null && wifiRssi in -127..-1) put("wifi_rssi", wifiRssi)
+            if (downKbps > 0) put("down_kbps", downKbps)
+            if (upKbps > 0) put("up_kbps", upKbps)
+            put("not_metered", notMetered)
+            if (latestJitterMs >= 0.0) put("jitter_ms", kotlin.math.round(latestJitterMs * 10.0) / 10.0)
+            if (latestSendFailures > 0) put("send_failures", latestSendFailures)
+            if (latestUnderruns > 0) put("underruns", latestUnderruns)
             put("wifi_insecure", latestWifiInsecure)
             put("wifi_security", latestWifiSecurityLabel)
             put("private_dns_mode", latestPrivateDnsMode)
@@ -82,10 +97,13 @@ class NetworkSentinel(context: Context) {
         var latestSnapshot: SignalSnapshot = SignalSnapshot()
             private set
 
-        // WO-309: Zero-Trust Mobile Wi-Fi Security & Private DNS Posture
+        // WO-309 + WO-332: Zero-Trust Wi-Fi Posture + Live Audio Jitter / Packet-Loss Counters
         @Volatile var latestWifiInsecure: Boolean = false
         @Volatile var latestWifiSecurityLabel: String = ""
         @Volatile var latestPrivateDnsMode: String = ""
+        @Volatile var latestJitterMs: Double = -1.0
+        @Volatile var latestSendFailures: Int = 0
+        @Volatile var latestUnderruns: Int = 0
         @Volatile private var lastInsecureWifiAlertMs: Long = 0L
 
         fun refreshOneShotSnapshot(context: Context): SignalSnapshot {
@@ -189,6 +207,12 @@ class NetworkSentinel(context: Context) {
             dbm = dbmOut,
             level = lvlOut,
             state = health,
+            rsrq = if (activeTransport == "CELLULAR") cellularRsrq else null,
+            sinr = if (activeTransport == "CELLULAR") cellularSinr else null,
+            wifiRssi = latestWifiRssi,
+            downKbps = latestDownKbps,
+            upKbps = latestUpKbps,
+            notMetered = latestNotMetered,
             updatedAtMs = System.currentTimeMillis(),
         )
         latestSnapshot = snap
@@ -199,6 +223,13 @@ class NetworkSentinel(context: Context) {
             mainHandler.post { onConnectionLost?.invoke() }
         }
     }
+
+    @Volatile private var cellularRsrq: Int? = null
+    @Volatile private var cellularSinr: Int? = null
+    @Volatile private var latestWifiRssi: Int? = null
+    @Volatile private var latestDownKbps: Int = 0
+    @Volatile private var latestUpKbps: Int = 0
+    @Volatile private var latestNotMetered: Boolean = false
 
     private fun updateFromCapabilities(caps: NetworkCapabilities?) {
         val wasConnected = isConnected
@@ -212,6 +243,13 @@ class NetworkSentinel(context: Context) {
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "ETHERNET"
             else -> "NONE"
         }
+        latestDownKbps = caps?.linkDownstreamBandwidthKbps ?: 0
+        latestUpKbps = caps?.linkUpstreamBandwidthKbps ?: 0
+        latestNotMetered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
+        latestWifiRssi = if (activeTransport == "WIFI" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val ss = caps?.signalStrength ?: Int.MIN_VALUE
+            if (ss in -127..-1) ss else null
+        } else null
         inspectMobileNetworkSecurity(caps)
         publishSnapshot(triggerLostCheck = wasConnected && !isConnected)
         if (!wasConnected && isConnected) {
@@ -344,15 +382,21 @@ class NetworkSentinel(context: Context) {
                         parsedType = "5G"
                         val cand = if (nr.ssRsrp != CellInfo.UNAVAILABLE) nr.ssRsrp else nr.dbm
                         if (cand in -150..-30) parsedDbm = cand
+                        cellularRsrq = if (nr.ssRsrq != CellInfo.UNAVAILABLE) nr.ssRsrq else null
+                        cellularSinr = if (nr.ssSinr != CellInfo.UNAVAILABLE) nr.ssSinr else null
                     }
                     lte != null -> {
                         parsedType = "LTE"
                         val cand = if (lte.rsrp != CellInfo.UNAVAILABLE) lte.rsrp else lte.dbm
                         if (cand in -150..-30) parsedDbm = cand
+                        cellularRsrq = if (lte.rsrq != CellInfo.UNAVAILABLE) lte.rsrq else null
+                        cellularSinr = if (lte.rssnr != CellInfo.UNAVAILABLE) lte.rssnr else null
                     }
                     else -> {
                         val anyDbm = strengths.firstOrNull()?.dbm ?: Int.MIN_VALUE
                         if (anyDbm in -150..-30) parsedDbm = anyDbm
+                        cellularRsrq = null
+                        cellularSinr = null
                     }
                 }
             }

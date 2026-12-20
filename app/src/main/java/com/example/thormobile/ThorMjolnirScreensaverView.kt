@@ -87,6 +87,8 @@ class ThorMjolnirScreensaverView @JvmOverloads constructor(
                 cacheMode = WebSettings.LOAD_NO_CACHE
                 allowFileAccess = false
                 allowContentAccess = false
+                allowFileAccessFromFileURLs = false
+                allowUniversalAccessFromFileURLs = false
                 // Note: keep blockNetworkLoads=false so Chromium invokes shouldInterceptRequest
                 // for https://thor-local.assets/; all external hosts are hard-blocked inside shouldInterceptRequest.
                 blockNetworkLoads = false
@@ -105,6 +107,13 @@ class ThorMjolnirScreensaverView @JvmOverloads constructor(
             }
 
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    return request?.url?.host != VIRTUAL_HOST
+                }
+
                 override fun shouldInterceptRequest(
                     view: WebView?,
                     request: WebResourceRequest?,
@@ -125,7 +134,7 @@ class ThorMjolnirScreensaverView @JvmOverloads constructor(
     }
 
     private fun corsHeaders(): Map<String, String> = mapOf(
-        "Access-Control-Allow-Origin" to "*",
+        "Access-Control-Allow-Origin" to "https://$VIRTUAL_HOST",
         "Cache-Control" to "no-store",
     )
 

@@ -362,15 +362,18 @@ class RavenCenterActivity : AppCompatActivity() {
 
         fun sendLedgerWsRpcSync(reqJson: JSONObject, timeoutSec: Long = 55L): JSONObject? {
             return try {
-                val wsUrl = CLOUD_URL.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://") +
-                    "/ws-ledger?key=$SOVEREIGN_TOKEN"
+                val wsUrl = CLOUD_URL.replaceFirst("http://", "https://").replaceFirst("https://", "wss://") +
+                    "/ws-ledger"
                 val client = OkHttpClient.Builder()
                     .connectTimeout(10, TimeUnit.SECONDS)
                     .readTimeout(timeoutSec, TimeUnit.SECONDS)
                     .build()
                 val latch = CountDownLatch(1)
                 val ref = AtomicReference<JSONObject?>(null)
-                val req = Request.Builder().url(wsUrl).build()
+                val req = Request.Builder()
+                    .url(wsUrl)
+                    .addHeader("X-Thor-Key", SOVEREIGN_TOKEN)
+                    .build()
                 val ws = client.newWebSocket(req, object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
                         webSocket.send(reqJson.toString())
@@ -1160,6 +1163,9 @@ class RavenCenterActivity : AppCompatActivity() {
 
             composeSubjectInput = EditText(this@RavenCenterActivity).apply {
                 hint = "Subject (optional)"
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_FLAG_AUTO_CORRECT or
+                    android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
                 setHintTextColor(Color.parseColor("#64748B"))
                 setTextColor(Color.parseColor("#F8FAFC"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
@@ -1174,6 +1180,10 @@ class RavenCenterActivity : AppCompatActivity() {
 
             composeBodyInput = EditText(this@RavenCenterActivity).apply {
                 hint = "Write a message, question, or instructions for Thor..."
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                    android.text.InputType.TYPE_TEXT_FLAG_AUTO_CORRECT or
+                    android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
                 setHintTextColor(Color.parseColor("#64748B"))
                 setTextColor(Color.parseColor("#F8FAFC"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)

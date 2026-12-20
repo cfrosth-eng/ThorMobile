@@ -117,7 +117,11 @@ object VikingPopupOverlayManager {
     private val http = OkHttpClient.Builder()
         .addInterceptor { chain ->
             val orig = chain.request()
-            val req = if (orig.url.host.endsWith("thegodofthunder.com") && orig.header("X-Thor-Key") == null) {
+            val req = if (
+                orig.url.scheme == "https" &&
+                (orig.url.host == "thegodofthunder.com" || orig.url.host.endsWith(".thegodofthunder.com")) &&
+                orig.header("X-Thor-Key") == null
+            ) {
                 orig.newBuilder().header("X-Thor-Key", SOVEREIGN_TOKEN).build()
             } else {
                 orig

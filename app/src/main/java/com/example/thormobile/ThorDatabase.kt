@@ -8,14 +8,15 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [OutboxAudio::class, RavenMessageEntity::class],
-    version = 3,
+    entities = [OutboxAudio::class, RavenMessageEntity::class, ObdOfflineQueueEntity::class],
+    version = 4,
     exportSchema = false
 )
 abstract class ThorDatabase : RoomDatabase() {
 
     abstract fun outboxDao(): OutboxDao
     abstract fun ravenMessageDao(): RavenMessageDao
+    abstract fun obdOfflineQueueDao(): ObdOfflineQueueDao
 
     companion object {
         @Volatile
@@ -55,6 +56,25 @@ abstract class ThorDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `obd_offline_queue` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `vin` TEXT NOT NULL,
+                        `faultTrigger` TEXT NOT NULL,
+                        `freezeFrame` TEXT NOT NULL,
+                        `moduleReportJson` TEXT NOT NULL,
+                        `saveToDb` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getDatabase(context: Context): ThorDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -62,7 +82,7 @@ abstract class ThorDatabase : RoomDatabase() {
                     ThorDatabase::class.java,
                     "thor_local_memory.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigrationOnDowngrade()
                     .build()
                 INSTANCE = instance
