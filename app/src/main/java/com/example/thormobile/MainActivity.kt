@@ -273,9 +273,14 @@ class MainActivity : AppCompatActivity() {
             label = "OBD Reader",
             iconRes = R.drawable.orb_classic_bronze,
             accentHex = "#D97706",
-            initialStatus = null,
+            initialStatus = "NATIVE",
         ) {
-            openInBrowser("$CLOUD_URL/obd?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+            startActivity(
+                Intent(this@MainActivity, ObdTelemetryActivity::class.java).apply {
+                    putExtra("cloud_url", CLOUD_URL)
+                    putExtra("sovereign_token", SOVEREIGN_TOKEN)
+                }
+            )
         }
         orbGrid.addView(buildTwoColRow(torchCard, obdCard))
 

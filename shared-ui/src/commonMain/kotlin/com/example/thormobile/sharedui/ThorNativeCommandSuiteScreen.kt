@@ -33,8 +33,9 @@ fun ThorNativeCommandSuiteScreen(
     expensesSource: MonthlyExpensesDataSource,
     jukeboxiSource: JukeboxiDataSource? = null,
     jukeboxiPlayer: JukeboxiPlayerController? = null,
+    obdSource: ObdTelemetryDataSource? = null,
     platformLabel: String,
-    initialTab: String = "jukeboxi",
+    initialTab: String = "obd",
 ) {
     var activeTab by remember { mutableStateOf(initialTab) }
     ThorNorseTheme {
@@ -46,7 +47,7 @@ fun ThorNativeCommandSuiteScreen(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                 ) {
                     Text(
@@ -56,6 +57,9 @@ fun ThorNativeCommandSuiteScreen(
                         fontSize = 13.sp,
                         letterSpacing = 1.2.sp,
                     )
+                    if (obdSource != null) {
+                        SuiteTabBtn("OBD2 TELEMETRY", activeTab == "obd", ThorNorsePalette.EmeraldVerified) { activeTab = "obd" }
+                    }
                     if (jukeboxiSource != null && jukeboxiPlayer != null) {
                         SuiteTabBtn("JUKEBOXI", activeTab == "jukeboxi", ThorNorsePalette.AmberReopened) { activeTab = "jukeboxi" }
                     }
@@ -64,6 +68,11 @@ fun ThorNativeCommandSuiteScreen(
                 }
             }
             when (activeTab) {
+                "obd" -> if (obdSource != null) {
+                    ObdTelemetryScreen(dataSource = obdSource, platformLabel = platformLabel)
+                } else {
+                    ValhallaLogbookScreen(dataSource = valhallaSource, platformLabel = platformLabel)
+                }
                 "jukeboxi" -> if (jukeboxiSource != null && jukeboxiPlayer != null) {
                     JukeboxiScreen(dataSource = jukeboxiSource, player = jukeboxiPlayer, platformLabel = platformLabel)
                 } else {
@@ -82,14 +91,14 @@ private fun SuiteTabBtn(label: String, selected: Boolean, accent: Color, onClick
         Button(
             onClick = onClick,
             colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0D14)),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 4.dp),
             shape = RoundedCornerShape(8.dp),
         ) { Text(label, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold) }
     } else {
         OutlinedButton(
             onClick = onClick,
             border = BorderStroke(1.dp, ThorNorsePalette.BorderRunic),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 4.dp),
             shape = RoundedCornerShape(8.dp),
         ) { Text(label, color = ThorNorsePalette.FrostText, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
     }

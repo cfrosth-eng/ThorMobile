@@ -6,6 +6,7 @@ import androidx.compose.ui.window.WindowState
 import androidx.compose.ui.window.application
 import com.example.thormobile.sharedui.HttpCachedExpensesDataSource
 import com.example.thormobile.sharedui.HttpCachedJukeboxiDataSource
+import com.example.thormobile.sharedui.HttpCachedObdDataSource
 import com.example.thormobile.sharedui.HttpCachedValhallaDataSource
 import com.example.thormobile.sharedui.JukeboxiPlaybackState
 import com.example.thormobile.sharedui.JukeboxiPlayerController
@@ -142,10 +143,15 @@ fun main() = application {
         cacheFile = File(File(thorRoot, "data"), "jukeboxi_tuner_cache.json"),
     )
     val desktopPlayer = DesktopJukeboxiController()
+    val obdSource = HttpCachedObdDataSource(
+        baseUrl = "https://api.thegodofthunder.com",
+        sovereignToken = token,
+        cacheFile = File(File(thorRoot, "data"), "obd_telemetry_cache.json"),
+    )
 
     Window(
         onCloseRequest = ::exitApplication,
-        title = "Project Thor - Native Command Suite (Jukeboxi, Monthly Bills & Valhalla)",
+        title = "Project Thor - Native Command Suite (OBD2, Jukeboxi, Monthly Bills & Valhalla)",
         state = WindowState(width = 1160.dp, height = 840.dp),
     ) {
         ThorNativeCommandSuiteScreen(
@@ -153,6 +159,7 @@ fun main() = application {
             expensesSource = expensesSource,
             jukeboxiSource = jukeboxiSource,
             jukeboxiPlayer = desktopPlayer,
+            obdSource = obdSource,
             platformLabel = "Windows Desktop",
             initialTab = "jukeboxi",
         )
