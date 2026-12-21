@@ -503,7 +503,7 @@ class HttpCachedObdDataSource(
             val ks = didObj.keys()
             while (ks.hasNext()) {
                 val k = ks.next()
-                add(k to didObj.opt(k).toString())
+                add(k to (didObj.opt(k)?.toString() ?: ""))
             }
         }
 

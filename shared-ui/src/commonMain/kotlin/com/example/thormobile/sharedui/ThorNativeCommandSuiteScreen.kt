@@ -35,6 +35,7 @@ fun ThorNativeCommandSuiteScreen(
     jukeboxiPlayer: JukeboxiPlayerController? = null,
     obdSource: ObdTelemetryDataSource? = null,
     onSaveObdExport: ((String, String) -> String)? = null,
+    onPickAudioFiles: ((List<Pair<String, String>>) -> Unit) -> Unit = {},
     platformLabel: String,
     initialTab: String = "obd",
 ) {
@@ -75,7 +76,7 @@ fun ThorNativeCommandSuiteScreen(
                     ValhallaLogbookScreen(dataSource = valhallaSource, platformLabel = platformLabel)
                 }
                 "jukeboxi" -> if (jukeboxiSource != null && jukeboxiPlayer != null) {
-                    JukeboxiScreen(dataSource = jukeboxiSource, player = jukeboxiPlayer, platformLabel = platformLabel)
+                    JukeboxiScreen(dataSource = jukeboxiSource, player = jukeboxiPlayer, platformLabel = platformLabel, onPickAudioFiles = onPickAudioFiles)
                 } else {
                     MonthlyExpensesScreen(dataSource = expensesSource, platformLabel = platformLabel)
                 }
