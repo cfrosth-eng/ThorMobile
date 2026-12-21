@@ -370,9 +370,14 @@ class MainActivity : AppCompatActivity() {
             label = "Jukeboxi",
             iconRes = R.drawable.orb_classic_orchid,
             accentHex = "#F59E0B",
-            initialStatus = "TUNER",
+            initialStatus = "NATIVE",
         ) {
-            openInBrowser("$CLOUD_URL/jukeboxi?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+            startActivity(
+                Intent(this@MainActivity, JukeboxiActivity::class.java).apply {
+                    putExtra("cloud_url", CLOUD_URL)
+                    putExtra("sovereign_token", SOVEREIGN_TOKEN)
+                }
+            )
         }
         orbGrid.addView(buildTwoColRow(tvNewsCard, musicCard))
 

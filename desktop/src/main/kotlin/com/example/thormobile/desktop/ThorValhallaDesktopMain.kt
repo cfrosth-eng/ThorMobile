@@ -5,11 +5,18 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowState
 import androidx.compose.ui.window.application
 import com.example.thormobile.sharedui.HttpCachedExpensesDataSource
+import com.example.thormobile.sharedui.HttpCachedJukeboxiDataSource
 import com.example.thormobile.sharedui.HttpCachedValhallaDataSource
+import com.example.thormobile.sharedui.JukeboxiPlaybackState
+import com.example.thormobile.sharedui.JukeboxiPlayerController
+import com.example.thormobile.sharedui.JukeboxiStation
 import com.example.thormobile.sharedui.ThorNativeCommandSuiteScreen
+import java.awt.Desktop
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.io.File
+import java.net.URI
+import java.util.concurrent.CopyOnWriteArrayList
 
 private fun resolveThorRoot(): File {
     val dq = 34.toChar()
@@ -35,6 +42,82 @@ private fun readSovereignKeyFromEnv(thorRoot: File): String {
     return ""
 }
 
+private class DesktopJukeboxiController : JukeboxiPlayerController {
+    private var state = JukeboxiPlaybackState()
+    private var queue: List<JukeboxiStation> = emptyList()
+    private val listeners = CopyOnWriteArrayList<(JukeboxiPlaybackState) -> Unit>()
+
+    private fun emit(next: JukeboxiPlaybackState) {
+        state = next
+        listeners.forEach { it(next) }
+    }
+
+    override fun getState(): JukeboxiPlaybackState = state
+    override fun addListener(listener: (JukeboxiPlaybackState) -> Unit) {
+        listeners.addIfAbsent(listener)
+        listener(state)
+    }
+    override fun removeListener(listener: (JukeboxiPlaybackState) -> Unit) {
+        listeners.remove(listener)
+    }
+
+    override fun playItem(item: JukeboxiStation, queue: List<JukeboxiStation>) {
+        this.queue = queue
+        emit(
+            JukeboxiPlaybackState(
+                currentId = item.id,
+                title = item.name,
+                subtitle = item.subtitle,
+                sourceBadge = "DESKTOP",
+                streamUrl = item.url,
+                isPlaying = true,
+                statusNote = "Opened stream in system player / browser.",
+            )
+        )
+        browseUrl(item.url)
+    }
+
+    override fun togglePlayPause() {
+        emit(state.copy(isPlaying = !state.isPlaying, statusNote = if (state.isPlaying) "Paused" else "Active"))
+    }
+
+    override fun next() {
+        if (queue.isEmpty()) return
+        val idx = queue.indexOfFirst { it.id == state.currentId }.takeIf { it >= 0 } ?: 0
+        playItem(queue[(idx + 1) % queue.size], queue)
+    }
+
+    override fun previous() {
+        if (queue.isEmpty()) return
+        val idx = queue.indexOfFirst { it.id == state.currentId }.takeIf { it >= 0 } ?: 0
+        playItem(queue[(idx - 1 + queue.size) % queue.size], queue)
+    }
+
+    override fun stop() {
+        emit(JukeboxiPlaybackState(title = "Ready to Tune", subtitle = "Stopped", sourceBadge = "IDLE"))
+    }
+
+    override fun openExternalUrl(url: String, label: String) {
+        emit(
+            JukeboxiPlaybackState(
+                title = label,
+                subtitle = url,
+                sourceBadge = "WEB FEED",
+                streamUrl = url,
+                isPlaying = true,
+                statusNote = "Opened live feed in default browser.",
+            )
+        )
+        browseUrl(url)
+    }
+
+    private fun browseUrl(url: String) {
+        try {
+            if (Desktop.isDesktopSupported()) Desktop.getDesktop().browse(URI(url))
+        } catch (_: Exception) {}
+    }
+}
+
 fun main() = application {
     val thorRoot = resolveThorRoot()
     val token = readSovereignKeyFromEnv(thorRoot)
@@ -53,17 +136,25 @@ fun main() = application {
         sovereignToken = token,
         cacheFile = File(File(thorRoot, "data"), "monthly_expenses_cache.json"),
     )
+    val jukeboxiSource = HttpCachedJukeboxiDataSource(
+        baseUrl = "https://api.thegodofthunder.com",
+        sovereignToken = token,
+        cacheFile = File(File(thorRoot, "data"), "jukeboxi_tuner_cache.json"),
+    )
+    val desktopPlayer = DesktopJukeboxiController()
 
     Window(
         onCloseRequest = ::exitApplication,
-        title = "Project Thor - Native Command Suite (Monthly Bills & Valhalla)",
-        state = WindowState(width = 1140.dp, height = 840.dp),
+        title = "Project Thor - Native Command Suite (Jukeboxi, Monthly Bills & Valhalla)",
+        state = WindowState(width = 1160.dp, height = 840.dp),
     ) {
         ThorNativeCommandSuiteScreen(
             valhallaSource = valhallaSource,
             expensesSource = expensesSource,
+            jukeboxiSource = jukeboxiSource,
+            jukeboxiPlayer = desktopPlayer,
             platformLabel = "Windows Desktop",
-            initialTab = "expenses",
+            initialTab = "jukeboxi",
         )
     }
 }

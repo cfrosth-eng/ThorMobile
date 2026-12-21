@@ -31,8 +31,10 @@ import androidx.compose.ui.unit.sp
 fun ThorNativeCommandSuiteScreen(
     valhallaSource: ValhallaDataSource,
     expensesSource: MonthlyExpensesDataSource,
+    jukeboxiSource: JukeboxiDataSource? = null,
+    jukeboxiPlayer: JukeboxiPlayerController? = null,
     platformLabel: String,
-    initialTab: String = "expenses",
+    initialTab: String = "jukeboxi",
 ) {
     var activeTab by remember { mutableStateOf(initialTab) }
     ThorNorseTheme {
@@ -54,49 +56,41 @@ fun ThorNativeCommandSuiteScreen(
                         fontSize = 13.sp,
                         letterSpacing = 1.2.sp,
                     )
-                    if (activeTab == "expenses") {
-                        Button(
-                            onClick = { activeTab = "expenses" },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = ThorNorsePalette.GoldChiseled,
-                                contentColor = Color(0xFF0A0D14),
-                            ),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            shape = RoundedCornerShape(8.dp),
-                        ) { Text("MONTHLY BILLS", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold) }
-                    } else {
-                        OutlinedButton(
-                            onClick = { activeTab = "expenses" },
-                            border = BorderStroke(1.dp, ThorNorsePalette.BorderRunic),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            shape = RoundedCornerShape(8.dp),
-                        ) { Text("MONTHLY BILLS", color = ThorNorsePalette.FrostText, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                    if (jukeboxiSource != null && jukeboxiPlayer != null) {
+                        SuiteTabBtn("JUKEBOXI", activeTab == "jukeboxi", ThorNorsePalette.AmberReopened) { activeTab = "jukeboxi" }
                     }
-                    if (activeTab == "valhalla") {
-                        Button(
-                            onClick = { activeTab = "valhalla" },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = ThorNorsePalette.BifrostCyan,
-                                contentColor = Color(0xFF06131A),
-                            ),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            shape = RoundedCornerShape(8.dp),
-                        ) { Text("VALHALLA LOGBOOK", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold) }
-                    } else {
-                        OutlinedButton(
-                            onClick = { activeTab = "valhalla" },
-                            border = BorderStroke(1.dp, ThorNorsePalette.BorderRunic),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            shape = RoundedCornerShape(8.dp),
-                        ) { Text("VALHALLA LOGBOOK", color = ThorNorsePalette.FrostText, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-                    }
+                    SuiteTabBtn("MONTHLY BILLS", activeTab == "expenses", ThorNorsePalette.GoldChiseled) { activeTab = "expenses" }
+                    SuiteTabBtn("VALHALLA LOGBOOK", activeTab == "valhalla", ThorNorsePalette.BifrostCyan) { activeTab = "valhalla" }
                 }
             }
-            if (activeTab == "expenses") {
-                MonthlyExpensesScreen(dataSource = expensesSource, platformLabel = platformLabel, onBack = null)
-            } else {
-                ValhallaLogbookScreen(dataSource = valhallaSource, platformLabel = platformLabel, onBack = null)
+            when (activeTab) {
+                "jukeboxi" -> if (jukeboxiSource != null && jukeboxiPlayer != null) {
+                    JukeboxiScreen(dataSource = jukeboxiSource, player = jukeboxiPlayer, platformLabel = platformLabel)
+                } else {
+                    MonthlyExpensesScreen(dataSource = expensesSource, platformLabel = platformLabel)
+                }
+                "expenses" -> MonthlyExpensesScreen(dataSource = expensesSource, platformLabel = platformLabel)
+                else -> ValhallaLogbookScreen(dataSource = valhallaSource, platformLabel = platformLabel)
             }
         }
+    }
+}
+
+@Composable
+private fun SuiteTabBtn(label: String, selected: Boolean, accent: Color, onClick: () -> Unit) {
+    if (selected) {
+        Button(
+            onClick = onClick,
+            colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0D14)),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            shape = RoundedCornerShape(8.dp),
+        ) { Text(label, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold) }
+    } else {
+        OutlinedButton(
+            onClick = onClick,
+            border = BorderStroke(1.dp, ThorNorsePalette.BorderRunic),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            shape = RoundedCornerShape(8.dp),
+        ) { Text(label, color = ThorNorsePalette.FrostText, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
     }
 }
