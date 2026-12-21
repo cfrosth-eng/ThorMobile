@@ -537,12 +537,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         val (sagaLogCard, _) = buildClassicOrbTile(
-            label = "Saga Logbook",
+            label = "Valhalla Logbook",
             iconRes = R.drawable.orb_classic_orchid,
             accentHex = "#22D3EE",
-            initialStatus = "LOG",
+            initialStatus = "NATIVE",
         ) {
-            openInBrowser("$CLOUD_URL/saga-log?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+            startActivity(
+                Intent(this@MainActivity, ValhallaLogbookActivity::class.java).apply {
+                    putExtra("cloud_url", CLOUD_URL)
+                    putExtra("sovereign_token", SOVEREIGN_TOKEN)
+                }
+            )
         }
         orbGrid.addView(buildTwoColRow(blueprintCard, sagaLogCard))
 
