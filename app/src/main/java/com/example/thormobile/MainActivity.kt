@@ -551,6 +551,31 @@ class MainActivity : AppCompatActivity() {
         }
         orbGrid.addView(buildTwoColRow(blueprintCard, sagaLogCard))
 
+        // Row 10B (WO-349 / WO-350): Native Monthly Bills + Command Ledger
+        val (billsCard, _) = buildClassicOrbTile(
+            label = "Monthly Bills",
+            iconRes = R.drawable.orb_classic_gold,
+            accentHex = "#EAB308",
+            initialStatus = "NATIVE",
+        ) {
+            startActivity(
+                Intent(this@MainActivity, MonthlyExpensesActivity::class.java).apply {
+                    putExtra("cloud_url", CLOUD_URL)
+                    putExtra("sovereign_token", SOVEREIGN_TOKEN)
+                }
+            )
+        }
+
+        val (ledgerCard, _) = buildClassicOrbTile(
+            label = "Command Ledger",
+            iconRes = R.drawable.orb_classic_emerald,
+            accentHex = "#10B981",
+            initialStatus = "VAULT",
+        ) {
+            openInBrowser("$CLOUD_URL/notes?key=$SOVEREIGN_TOKEN&v=${System.currentTimeMillis()}")
+        }
+        orbGrid.addView(buildTwoColRow(billsCard, ledgerCard))
+
         // --- SECTION 5: DISPLAY & SETUP (Bottom Parked Controls) ---
         orbGrid.addView(buildNorseSectionDivider("ᛊ   DISPLAY & SETUP   ᛊ"))
 

@@ -167,6 +167,13 @@
             android:label="Valhalla Logbook"
             android:theme="@style/Theme.AppCompat.NoActionBar" />
 
+        <activity
+            android:name=".MonthlyExpensesActivity"
+            android:exported="false"
+            android:label="Monthly Bills"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.AppCompat.NoActionBar" />
+
     </application>
 
 </manifest>
