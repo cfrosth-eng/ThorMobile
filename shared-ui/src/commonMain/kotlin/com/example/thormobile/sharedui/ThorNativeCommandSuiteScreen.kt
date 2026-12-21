@@ -34,6 +34,7 @@ fun ThorNativeCommandSuiteScreen(
     jukeboxiSource: JukeboxiDataSource? = null,
     jukeboxiPlayer: JukeboxiPlayerController? = null,
     obdSource: ObdTelemetryDataSource? = null,
+    onSaveObdExport: ((String, String) -> String)? = null,
     platformLabel: String,
     initialTab: String = "obd",
 ) {
@@ -69,7 +70,7 @@ fun ThorNativeCommandSuiteScreen(
             }
             when (activeTab) {
                 "obd" -> if (obdSource != null) {
-                    ObdTelemetryScreen(dataSource = obdSource, platformLabel = platformLabel)
+                    ObdTelemetryScreen(dataSource = obdSource, platformLabel = platformLabel, onSaveExport = onSaveObdExport)
                 } else {
                     ValhallaLogbookScreen(dataSource = valhallaSource, platformLabel = platformLabel)
                 }

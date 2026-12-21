@@ -1,7 +1,9 @@
 package com.example.thormobile
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -31,11 +33,22 @@ class ObdTelemetryActivity : ComponentActivity() {
                         ObdLinkAutoWatchdog.pingWatchdogNow(cloudUrl)
                     } catch (_: Exception) {}
                 },
-                onOpenWebFallback = {
-                    val webUrl = "${cloudUrl.trimEnd('/')}/obd?key=$token&v=${System.currentTimeMillis()}"
+                onSaveExport = { filename, content ->
                     try {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(webUrl)))
-                    } catch (_: Exception) {}
+                        val outFile = File(filesDir, filename)
+                        outFile.writeText(content, Charsets.UTF_8)
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText(filename, content.take(65_000)))
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = if (filename.endsWith(".csv")) "text/csv" else "application/json"
+                            putExtra(Intent.EXTRA_SUBJECT, filename)
+                            putExtra(Intent.EXTRA_TEXT, content.take(65_000))
+                        }
+                        startActivity(Intent.createChooser(shareIntent, "Share $filename"))
+                        "Saved $filename (${content.length} B) & copied to clipboard."
+                    } catch (e: Exception) {
+                        "Export saved locally (${e.message ?: "share skipped"})."
+                    }
                 },
             )
         }

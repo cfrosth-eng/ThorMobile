@@ -160,6 +160,17 @@ fun main() = application {
             jukeboxiSource = jukeboxiSource,
             jukeboxiPlayer = desktopPlayer,
             obdSource = obdSource,
+            onSaveObdExport = { fname, content ->
+                try {
+                    val outFile = File(File(thorRoot, "data"), fname)
+                    outFile.parentFile?.mkdirs()
+                    outFile.writeText(content, Charsets.UTF_8)
+                    Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(outFile.absolutePath), null)
+                    "Saved \${outFile.absolutePath} (path copied to clipboard)."
+                } catch (e: Exception) {
+                    "Export error: \${e.message}"
+                }
+            },
             platformLabel = "Windows Desktop",
             initialTab = "jukeboxi",
         )
