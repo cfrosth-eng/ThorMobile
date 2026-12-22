@@ -232,23 +232,12 @@ fun JukeboxiScreen(
     )
 
     ThorNorseTheme {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            Jukeboxi50sPalette.CabinetDeep,
-                            Color(0xFF170B13),
-                            Jukeboxi50sPalette.CabinetDeep,
-                        )
-                    )
-                )
-        ) {
+        JukeboxiWurlitzerCabinetFrame(phase = animPhase, isPlaying = playback.isPlaying) {
+            Column(modifier = Modifier.fillMaxSize()) {
             // 1950s Illuminated Arch Marquee & Animated Neon Pilasters
             Jukeboxi50sArchHeader(
                 platformLabel = platformLabel,
-                vaultSummary = "${snapshot.vaultTracks.size} Vault • ${snapshot.radioStations.size} Radio • ${snapshot.scanners.size} Scanners",
+                vaultSummary = "${snapshot.vaultTracks.size} Vault • ${snapshot.radioStations.size} Radio • ${snapshot.scanners.size} Scan",
                 phase = animPhase,
                 isPlaying = playback.isPlaying,
                 aiDjOn = playback.aiDjOn,
@@ -881,6 +870,7 @@ fun JukeboxiScreen(
                 onSeekFraction = { player.seekToFraction(it) },
                 onVolumeChange = { player.setVolume(it) },
             )
+            }
         }
 
         // Add Track to Playlist Picker Dialog
@@ -958,11 +948,11 @@ private fun CabinetTrackCard(
 ) {
     Card(
         colors = CardDefaults.cardColors(
-            containerColor = if (active) Color(0xFF2B1722) else Jukeboxi50sPalette.MahoganyCard,
+            containerColor = if (active) Color(0xF03A1614) else Color(0xE0210E0D),
         ),
         border = BorderStroke(
             width = if (active) 1.5.dp else 1.dp,
-            color = if (active) Jukeboxi50sPalette.WurlitzerAmber else Jukeboxi50sPalette.ChromeDark,
+            color = if (active) Jukeboxi50sPalette.WurlitzerAmber else Jukeboxi50sPalette.ChromeMid.copy(alpha = 0.55f),
         ),
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth().clickable(onClick = onPlay),
